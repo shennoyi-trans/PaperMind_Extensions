@@ -48,7 +48,11 @@ const askSources = ref<
     year: string;
     publication: string;
     quote?: string;
+    page?: number;
+    context?: string;
     quoteCandidates?: string[];
+    sectionType?: string;
+    sectionHeading?: string;
   }>
 >([]);
 const askStatus = ref("");
@@ -654,6 +658,32 @@ const onCitationLeave = () => {
   citationPopover.value.visible = false;
 };
 
+const evidenceSearchText = (source: (typeof askSources.value)[number]) =>
+  `${source.quote || source.context || source.title || ""}`
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+
+const openEvidenceInViewer = async (source: (typeof askSources.value)[number]) => {
+  if (!source?.mainURL) {
+    return false;
+  }
+
+  const fileURL = await PLAPI.fileService.access(source.mainURL, true);
+  if (!fileURL) {
+    return false;
+  }
+
+  const params = new URLSearchParams({ file: fileURL });
+  const searchText = evidenceSearchText(source);
+  if (searchText) {
+    params.set("search", searchText);
+  }
+  const pageHash = source.page ? `#page=${source.page}` : "";
+  window.open(`../viewer/viewer.html?${params.toString()}${pageHash}`, "_blank");
+  return true;
+};
+
 const onCitationDoubleClick = async (event: MouseEvent) => {
   const target = event.target as HTMLElement | null;
   if (!target) {
@@ -668,8 +698,7 @@ const onCitationDoubleClick = async (event: MouseEvent) => {
     return;
   }
   const source = askSources.value[idx - 1];
-  if (source?.mainURL) {
-    await PLAPI.fileService.open(source.mainURL);
+  if (await openEvidenceInViewer(source)) {
     return;
   }
   const papers = (await PLAPI.paperService.loadByIds([

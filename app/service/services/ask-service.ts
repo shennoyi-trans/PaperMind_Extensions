@@ -27,6 +27,8 @@ export interface AskAnswer {
     page?: number;
     context?: string;
     quoteCandidates?: string[];
+    sectionType?: string;
+    sectionHeading?: string;
   }>;
 }
 
@@ -82,6 +84,8 @@ export interface ExperimentCompareResult {
 interface IAskSourceContext {
   fulltext: string;
   fallbackText: string;
+  page?: number;
+  locatorText?: string;
 }
 
 type AskContextProfile = "fast" | "balanced" | "detailed";
@@ -306,6 +310,11 @@ export class AskService extends Eventable<{}> {
         paper,
         contextText: "",
         distance: -1,
+        sectionType: undefined,
+        sectionHeading: undefined,
+        pageStart: undefined,
+        pageEnd: undefined,
+        locatorText: undefined,
       }));
     const seenPaperIds = new Set<string>();
     const results = [...focusedResults, ...semanticResults]
@@ -321,7 +330,8 @@ export class AskService extends Eventable<{}> {
     const focusedCount = focusedResults.length;
     const sourceContexts = new Map<string, IAskSourceContext>();
     const paperContexts = await Promise.all(
-      results.map(async ({ paper, contextText }, index) => {
+      results.map(async (result, index) => {
+        const { paper, contextText } = result;
         const shouldLoadFulltext =
           index < focusedCount || index < focusedCount + 4 || !contextText;
         const cachedFulltext = shouldLoadFulltext
@@ -352,6 +362,8 @@ export class AskService extends Eventable<{}> {
         sourceContexts.set(`${paper._id}`, {
           fulltext: searchableText,
           fallbackText,
+          page: result.pageStart,
+          locatorText: result.locatorText,
         });
 
         return {
@@ -364,16 +376,27 @@ export class AskService extends Eventable<{}> {
             authors: paper.authors,
             year: paper.year,
             publication: getPublicationString(paper),
-            quote,
+            quote: quote || result.locatorText,
+            page: result.pageStart,
+            context: result.locatorText,
+            sectionType: result.sectionType,
+            sectionHeading: result.sectionHeading,
           },
           context: [
             `[${index + 1}] ${paper.title}`,
             `Authors: ${paper.authors}`,
             `Year: ${paper.year}`,
             `Publication: ${getPublicationString(paper)}`,
+            result.sectionType ? `Matched section: ${result.sectionType}` : "",
+            result.sectionHeading ? `Section heading: ${result.sectionHeading}` : "",
+            result.pageStart
+              ? `PDF page: ${result.pageEnd && result.pageEnd !== result.pageStart ? `${result.pageStart}-${result.pageEnd}` : result.pageStart}`
+              : "",
             paper.abstract ? `Abstract: ${paper.abstract}` : "",
             relevantExcerpt ? `Indexed text: ${relevantExcerpt}` : "",
-            quote ? `Exact excerpt: "${quote}"` : "",
+            quote || result.locatorText
+              ? `Exact excerpt: "${quote || result.locatorText}"`
+              : "",
             paper.note ? `Note: ${paper.note}` : "",
           ]
             .filter(Boolean)
@@ -457,8 +480,9 @@ export class AskService extends Eventable<{}> {
       return {
         ...source,
         quote: refinedQuote || source.quote || "",
-        page: evidenceLocation.page,
-        context: evidenceLocation.context,
+        page: evidenceLocation.page || context?.page || source.page,
+        context:
+          evidenceLocation.context || context?.locatorText || source.context,
         quoteCandidates,
       };
     });

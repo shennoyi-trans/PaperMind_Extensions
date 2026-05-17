@@ -33,10 +33,37 @@ interface ISemanticSearchRow {
   distance: number;
 }
 
+export type SemanticChunkSection =
+  | "metadata"
+  | "abstract"
+  | "introduction"
+  | "related_work"
+  | "method"
+  | "experiment"
+  | "result"
+  | "discussion"
+  | "conclusion"
+  | "unknown";
+
+interface ISemanticChunkSearchRow extends ISemanticSearchRow {
+  chunk_id: number | null;
+  chunk_text: string | null;
+  section_type: SemanticChunkSection | null;
+  section_heading: string | null;
+  page_start: number | null;
+  page_end: number | null;
+  locator_text: string | null;
+}
+
 export interface ISemanticAskResult {
   paper: Entity;
   contextText: string;
   distance: number;
+  sectionType?: SemanticChunkSection;
+  sectionHeading?: string;
+  pageStart?: number;
+  pageEnd?: number;
+  locatorText?: string;
 }
 
 export interface IPaperIndexedContext {
@@ -67,6 +94,21 @@ interface IPgLikeResult<T> {
 
 interface IPgLikeClient {
   query<T = any>(sql: string, params?: any[]): Promise<IPgLikeResult<T>>;
+}
+
+interface ISemanticDocumentChunk {
+  chunkIndex: number;
+  text: string;
+  sectionType: SemanticChunkSection;
+  sectionHeading: string;
+  pageStart?: number;
+  pageEnd?: number;
+  locatorText: string;
+}
+
+interface ISemanticEmbeddedDocument {
+  documentEmbedding: number[];
+  chunks: Array<ISemanticDocumentChunk & { embedding: number[] }>;
 }
 
 export class SemanticSearchService extends Eventable<{}> {
@@ -104,9 +146,7 @@ export class SemanticSearchService extends Eventable<{}> {
     }
 
     const embedding = await this._embed(trimmedQuery);
-    const rows = (await this._hasPostgresURL())
-      ? await this._searchPgVector(trimmedQuery, embedding, topK)
-      : await this._searchPGliteVector(trimmedQuery, embedding, topK);
+    const rows = await this._searchHybridAskRows(trimmedQuery, embedding, topK);
 
     return this._rowsToEntities(rows);
   }
@@ -120,9 +160,7 @@ export class SemanticSearchService extends Eventable<{}> {
     }
 
     const embedding = await this._embed(trimmedQuery);
-    const rows = (await this._hasPostgresURL())
-      ? await this._searchPgVector(trimmedQuery, embedding, topK)
-      : await this._searchPGliteVector(trimmedQuery, embedding, topK);
+    const rows = await this._searchHybridAskRows(trimmedQuery, embedding, topK);
     const papers = await this._rowsToEntities(rows);
     const byId = new Map(papers.map((paper) => [`${paper._id}`, paper]));
 
@@ -133,11 +171,27 @@ export class SemanticSearchService extends Eventable<{}> {
           return null;
         }
 
-        return {
+        const result: ISemanticAskResult = {
           paper,
-          contextText: row.document_text || "",
+          contextText: row.chunk_text || row.document_text || "",
           distance: row.distance,
         };
+        if (row.section_type) {
+          result.sectionType = row.section_type;
+        }
+        if (row.section_heading) {
+          result.sectionHeading = row.section_heading;
+        }
+        if (row.page_start) {
+          result.pageStart = row.page_start;
+        }
+        if (row.page_end) {
+          result.pageEnd = row.page_end;
+        }
+        if (row.locator_text) {
+          result.locatorText = row.locator_text;
+        }
+        return result;
       })
       .filter((item): item is ISemanticAskResult => item !== null);
   }
@@ -579,6 +633,135 @@ export class SemanticSearchService extends Eventable<{}> {
     return result.rows;
   }
 
+  private async _searchHybridAskRows(
+    query: string,
+    embedding: number[],
+    topK: number
+  ): Promise<ISemanticChunkSearchRow[]> {
+    const usePostgres = await this._hasPostgresURL();
+    const chunkRows = usePostgres
+      ? await this._searchPgVectorChunks(embedding, Math.max(topK * 4, 24))
+      : await this._searchPGliteVectorChunks(embedding, Math.max(topK * 4, 24));
+
+    const mergedRows: ISemanticChunkSearchRow[] = [];
+    const seenPaperIds = new Set<string>();
+    for (const row of chunkRows) {
+      if (seenPaperIds.has(row.id)) {
+        continue;
+      }
+      seenPaperIds.add(row.id);
+      mergedRows.push(row);
+      if (mergedRows.length >= topK) {
+        break;
+      }
+    }
+
+    if (mergedRows.length >= topK) {
+      return mergedRows;
+    }
+
+    const paperRows = usePostgres
+      ? await this._searchPgVector(query, embedding, topK)
+      : await this._searchPGliteVector(query, embedding, topK);
+    for (const row of paperRows) {
+      if (seenPaperIds.has(row.id)) {
+        continue;
+      }
+      seenPaperIds.add(row.id);
+      mergedRows.push({
+        ...row,
+        chunk_id: null,
+        chunk_text: null,
+        section_type: null,
+        section_heading: null,
+        page_start: null,
+        page_end: null,
+        locator_text: null,
+      });
+      if (mergedRows.length >= topK) {
+        break;
+      }
+    }
+
+    return mergedRows;
+  }
+
+  private async _searchPGliteVectorChunks(
+    embedding: number[],
+    topK: number
+  ): Promise<ISemanticChunkSearchRow[]> {
+    const db = await this._getPGlite();
+    await this._ensurePGliteSchema();
+    return this._searchVectorChunksOnClient(db, embedding, topK);
+  }
+
+  private async _searchPgVectorChunks(
+    embedding: number[],
+    topK: number
+  ): Promise<ISemanticChunkSearchRow[]> {
+    const pool = await this._getPool();
+    await this._ensureSchema();
+    return this._searchVectorChunksOnClient(pool, embedding, topK);
+  }
+
+  private async _searchVectorChunksOnClient(
+    client: IPgLikeClient,
+    embedding: number[],
+    topK: number
+  ): Promise<ISemanticChunkSearchRow[]> {
+    const vectorText = `[${embedding.join(",")}]`;
+    const result = await client.query<ISemanticChunkSearchRow>(
+      `
+      SELECT
+        p.id::text AS id,
+        p.title,
+        p.abstract,
+        p.document_text,
+        COALESCE(p.year::text, '') AS year,
+        COALESCE(p.publication, p.journal, p.booktitle, '') AS publication,
+        array_remove(array_agg(DISTINCT a.name), NULL) AS authors,
+        array_remove(array_agg(DISTINCT c.name), NULL) AS categories,
+        pc.id AS chunk_id,
+        pc.text AS chunk_text,
+        pc.section_type AS section_type,
+        pc.section_heading AS section_heading,
+        pc.page_start AS page_start,
+        pc.page_end AS page_end,
+        pc.locator_text AS locator_text,
+        pc.embedding <=> $1::vector AS distance
+      FROM paper_chunks pc
+      JOIN papers p ON p.id = pc.paper_id
+      LEFT JOIN paper_authors pa ON pa.paper_id = p.id
+      LEFT JOIN authors a ON a.id = pa.author_id
+      LEFT JOIN paper_categories cat_link ON cat_link.paper_id = p.id
+      LEFT JOIN categories c ON c.id = cat_link.category_id
+      WHERE pc.embedding IS NOT NULL
+      GROUP BY
+        p.id,
+        p.title,
+        p.abstract,
+        p.document_text,
+        p.year,
+        p.publication,
+        p.journal,
+        p.booktitle,
+        pc.id,
+        pc.text,
+        pc.section_type,
+        pc.section_heading,
+        pc.page_start,
+        pc.page_end,
+        pc.locator_text,
+        pc.embedding
+      ORDER BY pc.embedding <=> $1::vector
+      LIMIT $2
+      `,
+      [vectorText, topK]
+    );
+
+    return result.rows;
+  }
+
   private async _queryPaperRowsByIds(ids: string[]): Promise<ISemanticSearchRow[]> {
     if (ids.length === 0) {
       return [];
@@ -740,6 +923,26 @@ export class SemanticSearchService extends Eventable<{}> {
       )
     `);
     await client.query(`
+      CREATE TABLE IF NOT EXISTS paper_chunks (
+        id bigserial PRIMARY KEY,
+        paper_id text NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+        chunk_index integer NOT NULL,
+        section_type text NOT NULL,
+        section_heading text,
+        page_start integer,
+        page_end integer,
+        text text NOT NULL,
+        locator_text text,
+        embedding vector(${dimensions}),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (paper_id, chunk_index)
+      )
+    `);
+    await client.query(`
+      ALTER TABLE paper_chunks
+      ADD COLUMN IF NOT EXISTS locator_text text
+    `);
+    await client.query(`
       CREATE TABLE IF NOT EXISTS search_history (
         id bigserial PRIMARY KEY,
         query text NOT NULL,
@@ -753,6 +956,12 @@ export class SemanticSearchService extends Eventable<{}> {
     await client.query(
       "CREATE INDEX IF NOT EXISTS papers_embedding_hnsw_idx ON papers USING hnsw (embedding vector_cosine_ops)"
     );
+    await client.query(
+      "CREATE INDEX IF NOT EXISTS paper_chunks_embedding_hnsw_idx ON paper_chunks USING hnsw (embedding vector_cosine_ops)"
+    );
+    await client.query(
+      "CREATE INDEX IF NOT EXISTS paper_chunks_paper_section_idx ON paper_chunks (paper_id, section_type)"
+    );
   }
 
   private async _indexEntities(entities: Entity[]) {
@@ -763,30 +972,35 @@ export class SemanticSearchService extends Eventable<{}> {
     const documents = await Promise.all(
       entities.map((entity) => this._documentText(entity))
     );
-    const embeddings = await Promise.all(
-      documents.map((document) => this._embedFullDocument(document))
+    const embeddedDocuments = await Promise.all(
+      documents.map((document) => this._embedDocumentForIndex(document))
     );
 
     if (await this._hasPostgresURL()) {
       const pool = await this._getPool();
-      return this._upsertEmbeddingsToClient(pool, entities, documents, embeddings);
+      return this._upsertEmbeddingsToClient(
+        pool,
+        entities,
+        documents,
+        embeddedDocuments
+      );
     }
 
     const db = await this._getPGlite();
-    return this._upsertEmbeddingsToClient(db, entities, documents, embeddings);
+    return this._upsertEmbeddingsToClient(db, entities, documents, embeddedDocuments);
   }
 
   private async _upsertEmbeddingsToClient(
     client: IPgLikeClient,
     entities: Entity[],
     documents: string[],
-    embeddings: number[][]
+    embeddedDocuments: ISemanticEmbeddedDocument[]
   ) {
     let indexed = 0;
 
     for (let i = 0; i < entities.length; i += 1) {
       const entity = entities[i];
-      const embedding = embeddings[i];
+      const embeddedDocument = embeddedDocuments[i];
       const publication = getPublicationString(entity);
 
       await client.query(
@@ -824,7 +1038,7 @@ export class SemanticSearchService extends Eventable<{}> {
           publication || null,
           entity.journal || null,
           entity.booktitle || null,
-          `[${embedding.join(",")}]`,
+          `[${embeddedDocument.documentEmbedding.join(",")}]`,
         ]
       );
 
@@ -875,6 +1089,49 @@ export class SemanticSearchService extends Eventable<{}> {
         );
       }
 
+      await client.query("DELETE FROM paper_chunks WHERE paper_id = $1", [
+        `${entity._id}`,
+      ]);
+      for (const chunk of embeddedDocument.chunks) {
+        await client.query(
+          `
+          INSERT INTO paper_chunks (
+            paper_id,
+            chunk_index,
+            section_type,
+            section_heading,
+            page_start,
+            page_end,
+            text,
+            locator_text,
+            embedding,
+            updated_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::vector, now())
+          ON CONFLICT (paper_id, chunk_index) DO UPDATE SET
+            section_type = EXCLUDED.section_type,
+            section_heading = EXCLUDED.section_heading,
+            page_start = EXCLUDED.page_start,
+            page_end = EXCLUDED.page_end,
+            text = EXCLUDED.text,
+            locator_text = EXCLUDED.locator_text,
+            embedding = EXCLUDED.embedding,
+            updated_at = now()
+          `,
+          [
+            `${entity._id}`,
+            chunk.chunkIndex,
+            chunk.sectionType,
+            chunk.sectionHeading || null,
+            chunk.pageStart || null,
+            chunk.pageEnd || null,
+            chunk.text,
+            chunk.locatorText || null,
+            `[${chunk.embedding.join(",")}]`,
+          ]
+        );
+      }
+
       indexed += 1;
     }
 
@@ -895,8 +1152,8 @@ export class SemanticSearchService extends Eventable<{}> {
       .filter(Boolean)
       .join("\n");
 
-    // Keep full text for indexing context. Embedding is computed via chunking
-    // in _embedFullDocument to avoid short-context truncation.
+    // Keep full text for indexing context. Embedding is computed via semantic
+    // chunks to avoid short-context truncation and preserve PDF page anchors.
     return this._normalizeDocumentText(
       [metadata, fulltext || ""].filter(Boolean).join("\n\n")
     );
@@ -916,7 +1173,11 @@ export class SemanticSearchService extends Eventable<{}> {
 
   private _normalizeDocumentText(input: string) {
     const normalized = `${input || ""}`
-      .replace(/\s+/g, " ")
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.replace(/[ \t]+/g, " ").trim())
+      .join("\n")
+      .replace(/\n{4,}/g, "\n\n\n")
       .trim();
 
     if (!normalized) {
@@ -927,39 +1188,261 @@ export class SemanticSearchService extends Eventable<{}> {
     return normalized.slice(0, 200000);
   }
 
-  private async _embedFullDocument(document: string): Promise<number[]> {
-    const chunks = this._splitForEmbedding(document);
-    const vectors = await this._embedBatch(chunks);
-    return this._meanPoolEmbeddings(vectors);
+  private async _embedDocumentForIndex(
+    document: string
+  ): Promise<ISemanticEmbeddedDocument> {
+    const chunks = this._splitDocumentIntoSemanticChunks(document);
+    const vectors = await this._embedBatch(chunks.map((chunk) => chunk.text));
+    return {
+      documentEmbedding: this._meanPoolEmbeddings(vectors),
+      chunks: chunks.map((chunk, index) => ({
+        ...chunk,
+        embedding: vectors[index],
+      })),
+    };
   }
 
-  private _splitForEmbedding(document: string): string[] {
-    const normalized = `${document || ""}`.replace(/\s+/g, " ").trim();
+  private _splitDocumentIntoSemanticChunks(document: string): ISemanticDocumentChunk[] {
+    const normalized = `${document || ""}`.replace(/\r\n?/g, "\n").trim();
     if (!normalized) {
-      return ["Untitled paper"];
+      return [
+        {
+          chunkIndex: 0,
+          text: "Untitled paper",
+          sectionType: "unknown",
+          sectionHeading: "",
+          locatorText: "Untitled paper",
+        },
+      ];
+    }
+
+    const chunks: ISemanticDocumentChunk[] = [];
+    const pageBlocks = this._documentPageBlocks(normalized);
+    const firstPageMarker = normalized.search(/^\[Page\s+\d+\]\s*$/im);
+    const metadataText =
+      firstPageMarker > 0 ? normalized.slice(0, firstPageMarker).trim() : "";
+
+    if (metadataText) {
+      chunks.push(
+        ...this._semanticSegmentToChunks({
+          text: metadataText,
+          sectionType: "metadata",
+          sectionHeading: "Metadata",
+          chunkIndexStart: chunks.length,
+        })
+      );
+    }
+
+    let sectionType: SemanticChunkSection = "unknown";
+    let sectionHeading = "";
+    let segmentLines: string[] = [];
+    let segmentPageStart: number | undefined;
+    let segmentPageEnd: number | undefined;
+
+    const flushSegment = () => {
+      const text = segmentLines.join("\n").trim();
+      if (!text) {
+        segmentLines = [];
+        segmentPageStart = undefined;
+        segmentPageEnd = undefined;
+        return;
+      }
+
+      chunks.push(
+        ...this._semanticSegmentToChunks({
+          text,
+          sectionType,
+          sectionHeading,
+          pageStart: segmentPageStart,
+          pageEnd: segmentPageEnd,
+          chunkIndexStart: chunks.length,
+        })
+      );
+      segmentLines = [];
+      segmentPageStart = undefined;
+      segmentPageEnd = undefined;
+    };
+
+    for (const pageBlock of pageBlocks) {
+      const lines = pageBlock.content
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+
+      for (const line of lines) {
+        const headingType = this._sectionTypeFromHeading(line);
+        if (headingType) {
+          flushSegment();
+          sectionType = headingType;
+          sectionHeading = this._cleanSectionHeading(line);
+          continue;
+        }
+
+        if (segmentPageStart === undefined) {
+          segmentPageStart = pageBlock.page;
+        }
+        segmentPageEnd = pageBlock.page;
+        segmentLines.push(line);
+      }
+    }
+
+    flushSegment();
+
+    if (chunks.length === 0) {
+      chunks.push(
+        ...this._semanticSegmentToChunks({
+          text: normalized,
+          sectionType: "unknown",
+          sectionHeading: "",
+          chunkIndexStart: 0,
+        })
+      );
+    }
+
+    return chunks.slice(0, 96).map((chunk, index) => ({
+      ...chunk,
+      chunkIndex: index,
+    }));
+  }
+
+  private _documentPageBlocks(text: string): Array<{ page: number; content: string }> {
+    const matches = [...`${text || ""}`.matchAll(/^\[Page\s+(\d+)\]\s*$/gim)];
+    if (matches.length === 0) {
+      return [{ page: 1, content: text }];
+    }
+
+    return matches.map((match, index) => {
+      const start = (match.index || 0) + match[0].length;
+      const end =
+        index + 1 < matches.length ? matches[index + 1].index || text.length : text.length;
+      return {
+        page: Number(match[1]),
+        content: text.slice(start, end).trim(),
+      };
+    });
+  }
+
+  private _semanticSegmentToChunks(args: {
+    text: string;
+    sectionType: SemanticChunkSection;
+    sectionHeading: string;
+    pageStart?: number;
+    pageEnd?: number;
+    chunkIndexStart: number;
+  }): ISemanticDocumentChunk[] {
+    const normalized = args.text.replace(/[ \t]+/g, " ").trim();
+    if (!normalized) {
+      return [];
     }
 
     const maxChunkChars = 6000;
     const overlapChars = 600;
-    const chunks: string[] = [];
-
+    const chunks: ISemanticDocumentChunk[] = [];
     let start = 0;
     while (start < normalized.length) {
       let end = Math.min(start + maxChunkChars, normalized.length);
       if (end < normalized.length) {
-        const boundary = normalized.lastIndexOf(" ", end);
+        const newlineBoundary = normalized.lastIndexOf("\n", end);
+        const sentenceBoundary = Math.max(
+          normalized.lastIndexOf(". ", end),
+          normalized.lastIndexOf("。", end),
+          normalized.lastIndexOf("; ", end)
+        );
+        const boundary = Math.max(newlineBoundary, sentenceBoundary);
         if (boundary > start + 1000) {
-          end = boundary;
+          end = boundary + 1;
         }
       }
-      chunks.push(normalized.slice(start, end));
+      const text = normalized.slice(start, end).trim();
+      if (text) {
+        chunks.push({
+          chunkIndex: args.chunkIndexStart + chunks.length,
+          text,
+          sectionType: args.sectionType,
+          sectionHeading: args.sectionHeading,
+          pageStart: args.pageStart,
+          pageEnd: args.pageEnd,
+          locatorText: this._locatorText(text),
+        });
+      }
       if (end >= normalized.length) {
         break;
       }
       start = Math.max(0, end - overlapChars);
     }
 
-    return chunks.slice(0, 64);
+    return chunks;
+  }
+
+  private _sectionTypeFromHeading(line: string): SemanticChunkSection | null {
+    const heading = this._cleanSectionHeading(line);
+    if (!heading || heading.length > 90) {
+      return null;
+    }
+
+    const wordCount = heading.split(/\s+/).filter(Boolean).length;
+    const looksLikeHeading =
+      wordCount <= 12 &&
+      !/[.!?。！？]$/.test(heading) &&
+      /[a-zA-Z]/.test(heading);
+    if (!looksLikeHeading) {
+      return null;
+    }
+
+    const lower = heading.toLowerCase();
+    if (/^abstract$/.test(lower)) {
+      return "abstract";
+    }
+    if (/introduction|background|motivation/.test(lower)) {
+      return "introduction";
+    }
+    if (/related work|prior work|literature review/.test(lower)) {
+      return "related_work";
+    }
+    if (
+      /method|methodology|approach|proposed|model|architecture|framework|algorithm|system design|implementation/.test(
+        lower
+      )
+    ) {
+      return "method";
+    }
+    if (
+      /experiment|experimental|evaluation|setup|dataset|benchmark|baseline|ablation/.test(
+        lower
+      )
+    ) {
+      return "experiment";
+    }
+    if (/result|analysis|finding/.test(lower)) {
+      return "result";
+    }
+    if (/discussion|limitation|future work/.test(lower)) {
+      return "discussion";
+    }
+    if (/conclusion|summary/.test(lower)) {
+      return "conclusion";
+    }
+
+    const numberedHeading = /^(?:\d+(?:\.\d+)*|[ivxlcdm]+)\s+(.+)$/i.exec(
+      heading
+    );
+    return numberedHeading ? "unknown" : null;
+  }
+
+  private _cleanSectionHeading(line: string) {
+    return `${line || ""}`
+      .replace(/\t+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/^section\s+/i, "")
+      .trim();
+  }
+
+  private _locatorText(text: string) {
+    const lines = `${text || ""}`
+      .split("\n")
+      .map((line) => line.replace(/\s+/g, " ").trim())
+      .filter((line) => line.length >= 24);
+    return (lines[0] || `${text || ""}`.replace(/\s+/g, " ").trim()).slice(0, 220);
   }
 
   private _meanPoolEmbeddings(vectors: number[][]): number[] {

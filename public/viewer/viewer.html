@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0"
+    />
+    <title>PaperMind PDF Viewer</title>
+    <style>
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        color: #111827;
+        background: #f3f4f6;
+        font-family:
+          Inter,
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+      }
+
+      .shell {
+        display: grid;
+        grid-template-rows: auto 1fr;
+        width: 100%;
+        height: 100%;
+      }
+
+      .toolbar {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 12px;
+        align-items: center;
+        min-height: 44px;
+        padding: 6px 10px;
+        border-bottom: 1px solid #d1d5db;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+
+      .meta {
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+      }
+
+      .tag {
+        flex: 0 0 auto;
+        padding: 2px 7px;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        color: #374151;
+        background: #f9fafb;
+        line-height: 18px;
+      }
+
+      .search {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: #4b5563;
+      }
+
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      button {
+        height: 30px;
+        padding: 0 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        color: #111827;
+        background: #ffffff;
+        cursor: pointer;
+        font: inherit;
+        font-size: 12px;
+      }
+
+      button:hover {
+        background: #f3f4f6;
+      }
+
+      iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background: #52525b;
+      }
+
+      .empty {
+        display: grid;
+        place-items: center;
+        height: 100%;
+        color: #6b7280;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="toolbar">
+        <div class="meta">
+          <span id="pageTag" class="tag">PDF</span>
+          <span id="searchText" class="search"></span>
+        </div>
+        <div class="actions">
+          <button id="openOriginal" type="button">Open Original</button>
+        </div>
+      </header>
+      <iframe id="pdfFrame" title="PDF"></iframe>
+      <div id="emptyState" class="empty" hidden>No PDF file was provided.</div>
+    </main>
+
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const rawFile = params.get("file") || "";
+      const search = params.get("search") || "";
+      const hashPage = /page=(\d+)/.exec(window.location.hash || "");
+      const page = hashPage ? hashPage[1] : params.get("page") || "";
+      const frame = document.getElementById("pdfFrame");
+      const empty = document.getElementById("emptyState");
+      const pageTag = document.getElementById("pageTag");
+      const searchText = document.getElementById("searchText");
+      const openOriginal = document.getElementById("openOriginal");
+
+      const toFileURL = (value) => {
+        if (/^(?:file|https?):\/\//i.test(value)) {
+          return value;
+        }
+        const normalized = value.replace(/\\/g, "/");
+        if (/^[a-z]:\//i.test(normalized)) {
+          return encodeURI(`file:///${normalized}`);
+        }
+        if (normalized.startsWith("/")) {
+          return encodeURI(`file://${normalized}`);
+        }
+        return value;
+      };
+
+      const file = toFileURL(rawFile);
+
+      if (!rawFile) {
+        frame.hidden = true;
+        empty.hidden = false;
+      } else {
+        const pdfParams = new URLSearchParams();
+        if (page) {
+          pdfParams.set("page", page);
+          pageTag.textContent = `Page ${page}`;
+        }
+        if (search) {
+          pdfParams.set("search", search);
+          searchText.textContent = search;
+          searchText.title = search;
+        }
+        const pdfHash = pdfParams.toString();
+        frame.src = pdfHash ? `${file}#${pdfHash}` : file;
+        openOriginal.addEventListener("click", () => {
+          window.open(frame.src, "_blank");
+        });
+      }
+    </script>
+  </body>
+</html>
