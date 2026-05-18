@@ -3,6 +3,7 @@ import { Menu, app, globalShortcut } from "electron";
 import { Eventable } from "@/base/event";
 import { createDecorator } from "@/base/injection/injection";
 import { Process } from "@/base/process-id";
+import { LogService } from "@/common/services/log-service";
 import { loadLocales } from "@/locales/load";
 import {
   IPreferenceService,
@@ -32,6 +33,7 @@ export const IMenuService = createDecorator("menuService");
 
 export class MenuService extends Eventable<IMenuServiceState> {
   private readonly _locales: { t: (key: string) => string };
+  private readonly _logService = new LogService("main.log");
 
   constructor(
     @IPreferenceService private readonly _preferenceService: PreferenceService,
@@ -264,27 +266,46 @@ export class MenuService extends Eventable<IMenuServiceState> {
       PLMainAPILocal.windowProcessManagementService.browserWindows
         .get("quickpasteProcess")
         .show();
+      PLMainAPILocal.windowProcessManagementService.browserWindows
+        .get("quickpasteProcess")
+        .focus();
+    };
+
+    const registerQuickpasteShortcut = (
+      key: unknown,
+      mode: "cite" | "ask" | "compare"
+    ) => {
+      const accelerator = this._normalizeGlobalShortcut(key);
+      if (!accelerator || globalShortcut.isRegistered(accelerator)) {
+        return;
+      }
+      const registered = globalShortcut.register(accelerator, async () => {
+        await openQuickpaste(mode);
+      });
+      const level = registered ? "info" : "warn";
+      this._logService.log(
+        level,
+        `Global shortcut ${registered ? "registered" : "failed"}: ${mode}`,
+        accelerator,
+        false,
+        "MenuService"
+      );
     };
 
     const pluginKey = this._preferenceService.get("shortcutPlugin");
-    if (pluginKey && !globalShortcut.isRegistered(pluginKey as string)) {
-      globalShortcut.register(pluginKey as string, async () => {
-        await openQuickpaste("cite");
-      });
-    }
+    registerQuickpasteShortcut(pluginKey, "cite");
 
     const askKey = this._preferenceService.get("shortcutAsk");
-    if (askKey && !globalShortcut.isRegistered(askKey as string)) {
-      globalShortcut.register(askKey as string, async () => {
-        await openQuickpaste("ask");
-      });
-    }
+    registerQuickpasteShortcut(askKey, "ask");
 
     const compareKey = this._preferenceService.get("shortcutCompare");
-    if (compareKey && !globalShortcut.isRegistered(compareKey as string)) {
-      globalShortcut.register(compareKey as string, async () => {
-        await openQuickpaste("compare");
-      });
+    registerQuickpasteShortcut(compareKey, "compare");
+  }
+
+  private _normalizeGlobalShortcut(key: unknown) {
+    if (!key) {
+      return "";
     }
+    return `${key}`.replace(/\bMeta\b/g, "Super");
   }
 }

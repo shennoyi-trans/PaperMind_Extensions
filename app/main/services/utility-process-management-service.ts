@@ -5,6 +5,7 @@ import { Eventable } from "@/base/event";
 import { createDecorator } from "@/base/injection/injection";
 import { Process } from "@/base/process-id";
 import { ProcessStorage } from "@/base/process-storage";
+import { LogService } from "@/common/services/log-service";
 
 import extensionProcessEntry from "../../extension/extension-entry?modulePath";
 import serviceProcessEntry from "../../service/service-entry?modulePath";
@@ -21,6 +22,7 @@ export const IUtilityProcessManagementService = createDecorator(
 
 export class UtilityProcessManagementService extends Eventable<IUtilityProcessManagementServiceState> {
   public utlityProcesses: ProcessStorage;
+  private readonly _logService = new LogService("main.log");
 
   constructor() {
     super("utilityProcessManagementService", {
@@ -38,7 +40,47 @@ export class UtilityProcessManagementService extends Eventable<IUtilityProcessMa
     "UtiProcessManagement"
   )
   create(id: string, entry: string) {
-    const process = utilityProcess.fork(entry);
+    const process = utilityProcess.fork(entry, [], {
+      serviceName: id,
+      stdio: "pipe",
+    });
+
+    process.on("spawn", () => {
+      this._logService.info(
+        `Utility process spawned: ${id}`,
+        `pid=${process.pid ?? ""}`,
+        false,
+        "UtiProcessManagement"
+      );
+    });
+
+    process.on("exit", (code) => {
+      this._logService.error(
+        `Utility process exited: ${id}`,
+        `code=${code}`,
+        false,
+        "UtiProcessManagement"
+      );
+      this.fire({ destroyed: id });
+    });
+
+    process.stdout?.on("data", (chunk) => {
+      this._logService.info(
+        `Utility process stdout: ${id}`,
+        chunk.toString(),
+        false,
+        "UtiProcessManagement"
+      );
+    });
+
+    process.stderr?.on("data", (chunk) => {
+      this._logService.error(
+        `Utility process stderr: ${id}`,
+        chunk.toString(),
+        false,
+        "UtiProcessManagement"
+      );
+    });
 
     process.on("message", (message: { [key: string]: string }) => {
       if (message["type"] === "request-port") {

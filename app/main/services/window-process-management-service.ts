@@ -129,6 +129,12 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
     }
 
     const { entry, ...windowOptions } = options;
+    if (process.platform === "win32" && !windowOptions.icon) {
+      const icon = this._getAppIcon();
+      if (icon) {
+        windowOptions.icon = icon;
+      }
+    }
 
     this.browserWindows.set(id, new BrowserWindow(windowOptions));
     const win = this.browserWindows.get(id);
@@ -151,7 +157,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
         const detail = `Window: ${id}\nCode: ${code}\nReason: ${description}\nURL: ${validatedURL}`;
         console.error("[Window] did-fail-load", detail);
         try {
-          dialog.showErrorBox("PaperMind Load Failed", detail);
+          dialog.showErrorBox(`${app.getName()} Load Failed`, detail);
         } catch {}
       }
     );
@@ -159,7 +165,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       const detail = `Window: ${id}\nReason: ${details.reason}\nExit code: ${details.exitCode}`;
       console.error("[Window] render-process-gone", detail);
       try {
-        dialog.showErrorBox("PaperMind Renderer Crashed", detail);
+        dialog.showErrorBox(`${app.getName()} Renderer Crashed`, detail);
       } catch {}
     });
 
@@ -246,7 +252,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       Process.renderer,
       {
         entry: "index.html",
-        title: "PaperMind",
+        title: app.getName(),
         width: windowSize.width,
         height: windowSize.height,
         minWidth: 600,
@@ -547,28 +553,17 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       return;
     }
 
-    const iconCandidates = [
-      path.join(process.resourcesPath, "icon_v2.ico"),
-      path.join(process.cwd(), "build", "icon_v2.ico"),
-      path.join(app.getAppPath(), "build", "icon_v2.ico"),
-      path.join(process.resourcesPath, "app.asar.unpacked", "build", "icon_v2.ico"),
-    ];
-    const iconPath =
-      iconCandidates.find((candidate) => {
-        try {
-          return !!candidate && existsSync(candidate);
-        } catch {
-          return false;
-        }
-      }) || iconCandidates[0];
-    const icon = nativeImage.createFromPath(iconPath);
+    const icon = this._getAppIcon();
+    if (!icon) {
+      return;
+    }
 
     this._tray = new Tray(icon);
-    this._tray.setToolTip("PaperMind");
+    this._tray.setToolTip(app.getName());
     this._tray.setContextMenu(
       Menu.buildFromTemplate([
         {
-          label: "Show PaperMind",
+          label: `Show ${app.getName()}`,
           click: () => {
             if (mainWindow.isMinimized()) {
               mainWindow.restore();
@@ -593,6 +588,38 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       }
       mainWindow.show();
       mainWindow.focus();
+    });
+  }
+
+  private _getAppIcon() {
+    const iconPath = this._getAppIconPath();
+    if (!iconPath) {
+      return undefined;
+    }
+
+    const icon = nativeImage.createFromPath(iconPath);
+    return icon.isEmpty() ? undefined : icon;
+  }
+
+  private _getAppIconPath() {
+    if (process.platform !== "win32") {
+      return undefined;
+    }
+
+    const iconName = "icon_v2.ico";
+    const iconCandidates = [
+      path.join(process.resourcesPath, iconName),
+      path.join(process.cwd(), "build", iconName),
+      path.join(app.getAppPath(), "build", iconName),
+      path.join(process.resourcesPath, "app.asar.unpacked", "build", iconName),
+    ];
+
+    return iconCandidates.find((candidate) => {
+      try {
+        return !!candidate && existsSync(candidate);
+      } catch {
+        return false;
+      }
     });
   }
 

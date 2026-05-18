@@ -1,7 +1,5 @@
 import path from "path";
-import { PGlite } from "@electric-sql/pglite";
-import { vector } from "@electric-sql/pglite/vector";
-import { Pool } from "pg";
+import type { Pool } from "pg";
 
 import { errorcatching } from "@/base/error";
 import { Eventable } from "@/base/event";
@@ -114,7 +112,7 @@ interface ISemanticEmbeddedDocument {
 export class SemanticSearchService extends Eventable<{}> {
   private _pool?: Pool;
   private _poolConnectionString = "";
-  private _pglite?: PGlite;
+  private _pglite?: any;
   private _pglitePath = "";
 
   constructor(
@@ -482,7 +480,7 @@ export class SemanticSearchService extends Eventable<{}> {
     embedding: number[],
     topK: number
   ): Promise<ISemanticSearchRow[]> {
-    const db = await this._getPGlite();
+    const db = (await this._getPGlite()) as IPgLikeClient;
     await this._ensurePGliteSchema();
 
     const vectorText = `[${embedding.join(",")}]`;
@@ -690,7 +688,7 @@ export class SemanticSearchService extends Eventable<{}> {
     embedding: number[],
     topK: number
   ): Promise<ISemanticChunkSearchRow[]> {
-    const db = await this._getPGlite();
+    const db = (await this._getPGlite()) as IPgLikeClient;
     await this._ensurePGliteSchema();
     return this._searchVectorChunksOnClient(db, embedding, topK);
   }
@@ -794,7 +792,7 @@ export class SemanticSearchService extends Eventable<{}> {
       return result.rows;
     }
 
-    const db = await this._getPGlite();
+    const db = (await this._getPGlite()) as IPgLikeClient;
     await this._ensurePGliteSchema();
     const result = await db.query<ISemanticSearchRow>(sql, ids);
     return result.rows;
@@ -814,6 +812,7 @@ export class SemanticSearchService extends Eventable<{}> {
 
     if (!this._pool || this._poolConnectionString !== connectionString) {
       await this._pool?.end();
+      const { Pool } = await import("pg");
       this._pool = new Pool({ connectionString });
       this._poolConnectionString = connectionString;
     }
@@ -865,7 +864,7 @@ export class SemanticSearchService extends Eventable<{}> {
   }
 
   private async _ensurePGliteSchema() {
-    const db = await this._getPGlite();
+    const db = (await this._getPGlite()) as IPgLikeClient;
     await this._ensureSchemaOnClient(db);
   }
 
@@ -986,7 +985,7 @@ export class SemanticSearchService extends Eventable<{}> {
       );
     }
 
-    const db = await this._getPGlite();
+    const db = (await this._getPGlite()) as IPgLikeClient;
     return this._upsertEmbeddingsToClient(db, entities, documents, embeddedDocuments);
   }
 
@@ -1493,6 +1492,10 @@ export class SemanticSearchService extends Eventable<{}> {
       if (this._pglite) {
         await this._pglite.close();
       }
+      const [{ PGlite }, { vector }] = await Promise.all([
+        import("@electric-sql/pglite"),
+        import("@electric-sql/pglite/vector"),
+      ]);
       this._pglite = await PGlite.create({
         dataDir: dbPath,
         extensions: { vector },

@@ -277,7 +277,12 @@ async function initialize() {
 
 app.whenReady().then(() => {
   // Set application name for Windows 10+ notifications
-  if (process.platform === "win32") app.setAppUserModelId(app.getName());
+  if (process.platform === "win32") {
+    const appUserModelId = app.getName().toLowerCase().includes("beta")
+      ? "com.papermind.beta.app"
+      : "com.papermind.app";
+    app.setAppUserModelId(appUserModelId);
+  }
 
   app.on("browser-window-created", (_, window) => {
     if (!window) return;

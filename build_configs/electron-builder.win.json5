@@ -6,6 +6,7 @@
   productName: "PaperMind",
   copyright: "Copyright (c) 2026 PaperMind. All rights reserved.",
   asar: true,
+  asarUnpack: ["node_modules/**/*.node"],
   npmRebuild: false,
   buildDependenciesFromSource: false,
   electronDist: "node_modules/electron/dist",

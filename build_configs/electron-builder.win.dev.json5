@@ -2,9 +2,10 @@
  * @see https://www.electron.build/configuration/configuration
  */
 {
-  appId: "dev.beta.paperlib.app",
-  productName: "Paperlib Beta",
+  appId: "com.papermind.beta.app",
+  productName: "PaperMind Beta",
   asar: true,
+  asarUnpack: ["node_modules/**/*.node"],
   publish: [
     {
       provider: "generic",
@@ -22,7 +23,7 @@
       },
     ],
     artifactName: "${productName}_${version}.${ext}",
-    icon: "./icon_beta.ico",
+    icon: "build/icon_v2.ico",
   },
   nsis: {
     oneClick: false,
@@ -41,5 +42,11 @@
     "!assets",
     "!certificate.p12",
     "!tests",
+  ],
+  extraResources: [
+    {
+      from: "build/icon_v2.ico",
+      to: "icon_v2.ico",
+    },
   ],
 }
