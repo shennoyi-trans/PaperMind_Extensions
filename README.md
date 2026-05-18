@@ -33,13 +33,35 @@ I am an undergraduate student who uses Paperlib heavily in daily research readin
 - Improved evidence mapping chain to reduce repeated, weak, or irrelevant quote reuse.
 - Full-text chunked embedding with pooled document vectors for better long-paper semantic coverage.
 - Query-aware evidence excerpt assembly for Ask answers, improving metric/value retrieval (for example PSNR/SSIM) from full paper context.
+- Section-aware semantic chunks that preserve PDF section context during embedding and retrieval.
+- Source-backed PDF evidence viewer for jumping from Ask/Quickpaste citations to the original evidence page and matched text.
 - **Experiment Compare** for selected papers: extract full-text experiment tables, align shared datasets and metrics, and compare proposed methods against their baselines.
 - Quickpaste Compare mode with paper-style comparison tables, retained paper context, and LaTeX table export.
 - Personalized **arXiv recommendation** workflow: subscribe to research keywords, fetch related recent papers, score relevance, cache results, and add matched papers to the local library.
 - Interactive **paper knowledge graph** for exploring paper, author, topic, year, and semantic neighborhood relationships from the local library.
-- Double-click citation markers to open the corresponding source PDF directly.
+- Embedded PDF reader inside the main PaperMind workspace, with evidence-page opening, search highlighting, zoom controls, and reader back/forward navigation.
+- Double-click citation markers to open the corresponding source PDF evidence directly.
 - One-click answer copy with success-check interaction.
 - Quickpaste Ask layout, height, and footer interaction refinements.
+
+## Recent Fork Work
+
+This branch currently contains three fork-specific commits on top of upstream:
+
+- `f2f94a4` **Section-aware semantic chunks and PDF evidence viewer**
+  - Added section metadata to semantic chunks so retrieval can keep title/section context instead of treating long papers as flat text.
+  - Improved Ask evidence assembly so answers can surface more precise source excerpts, especially for metric-heavy questions.
+  - Added a lightweight PDF evidence viewer and connected Quickpaste evidence sources to source-page opening.
+
+- `4e2404f` **Windows and runtime robustness**
+  - Updated Windows app identity, Beta naming, packaged icon resources, and tray/window titles to use the PaperMind product identity.
+  - Added safer global shortcut registration with normalization and logging.
+  - Added utility-process spawn/stdout/stderr/exit logging, plus dynamic loading for native/vector database dependencies to make packaging more reliable.
+
+- `f905aa2` **Embedded PDF reader navigation**
+  - Moved evidence/PDF opening into the main PaperMind window through a dedicated viewer open request flow.
+  - Added reader history, sidebar back/forward buttons, mouse side-button navigation, keyboard navigation, and zoom controls.
+  - Simplified the PDF viewer page into an embedded reading surface with page, search, and zoom parameters.
 
 ## Screenshots
 
