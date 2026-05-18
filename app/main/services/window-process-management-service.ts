@@ -42,7 +42,13 @@ export interface IWindowProcessManagementServiceState {
   requestPort: string;
   destroyed: string;
   rendererProcess: string;
-  [key: string]: string;
+  viewerOpenRequest: {
+    fileURL: string;
+    search: string;
+    page?: number;
+    requestedAt: number;
+  } | null;
+  [key: string]: any;
 }
 
 export const IWindowProcessManagementService = createDecorator(
@@ -62,6 +68,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       requestPort: "",
       destroyed: "",
       rendererProcess: "",
+      viewerOpenRequest: null,
     });
 
     this.browserWindows = new WindowStorage();
@@ -189,7 +196,8 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       win.loadFile(entryURL);
     }
 
-    // Make all links open with the browser, not with the application
+    // Make external links open with the browser, but keep the PDF viewer
+    // windows inside the application.
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (
         url.includes(process.env.VITE_DEV_SERVER_URL || "") &&
@@ -197,16 +205,39 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       ) {
         return { action: "allow" };
       }
+
+      if (this._isInternalViewerURL(url)) {
+        return {
+          action: "allow",
+          overrideBrowserWindowOptions: {
+            title: `${app.getName()} PDF Viewer`,
+            width: 980,
+            height: 760,
+            minWidth: 720,
+            minHeight: 520,
+            webPreferences: {
+              webSecurity: false,
+              nodeIntegration: false,
+              contextIsolation: true,
+              sandbox: true,
+            },
+          },
+        };
+      }
+
       if (url.startsWith("http")) {
         shell.openExternal(url);
       }
       return { action: "deny" };
     });
-    win.webContents.on("will-navigate", function (e, url) {
+    win.webContents.on("will-navigate", (e, url) => {
       if (
         url.includes(process.env.VITE_DEV_SERVER_URL || "") &&
         process.env.NODE_ENV === "development"
       ) {
+        return;
+      }
+      if (this._isInternalViewerURL(url)) {
         return;
       }
       e.preventDefault();
@@ -357,6 +388,30 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       this.browserWindows
         .get(Process.quickpaste)
         .setVisibleOnAllWorkspaces(true);
+    }
+  }
+
+  @errorcatching("Failed to open the PDF viewer.", true, "WinProcessManagement")
+  openViewer(fileURL: string, search = "", page?: number) {
+    if (!fileURL) {
+      return;
+    }
+    this.fire({
+      viewerOpenRequest: {
+        fileURL,
+        search: `${search || ""}`.trim(),
+        page,
+        requestedAt: Date.now(),
+      },
+    });
+
+    const mainWindow = this.browserWindows.get(Process.renderer);
+    if (this._isWindowAlive(mainWindow)) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.show();
+      mainWindow.focus();
     }
   }
 
@@ -638,6 +693,19 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
     } else {
       const href = new URL(url, process.env.ELECTRON_RENDERER_URL).href;
       return href;
+    }
+  }
+
+  private _isInternalViewerURL(url: string) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "file:") {
+        return false;
+      }
+      const pathname = decodeURIComponent(parsed.pathname).replace(/\\/g, "/");
+      return pathname.endsWith("/dist/renderer/viewer/viewer.html");
+    } catch {
+      return false;
     }
   }
 

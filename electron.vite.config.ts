@@ -49,6 +49,7 @@ export default defineConfig({
         'path': "path-browserify",
       }
     },
+    publicDir: resolve(__dirname, 'public'),
     plugins: [vue()],
     root: "app/renderer/",
     build: {

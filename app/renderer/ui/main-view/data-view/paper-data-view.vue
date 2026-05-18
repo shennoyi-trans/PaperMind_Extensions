@@ -196,6 +196,20 @@ const onItemRightClicked = (selectedIndex: number[]) => {
   );
 };
 
+const openPDFInViewer = async (fileURL: string) => {
+  let searchText = "";
+  if (
+    uiState.commandBarSearchMode === "fulltext" &&
+    uiState.commandBarText !== ""
+  ) {
+    searchText = uiState.commandBarText;
+  }
+  await PLMainAPI.windowProcessManagementService.openViewer(
+    fileURL,
+    searchText
+  );
+};
+
 const onItemDoubleClicked = async (selectedIndex: number[]) => {
   onItemClicked(selectedIndex);
 
@@ -205,7 +219,7 @@ const onItemDoubleClicked = async (selectedIndex: number[]) => {
       targetPaperEntity.supplementaries[targetPaperEntity.defaultSup].url,
       true
     );
-    PLAPI.fileService.open(fileURL);
+    await openPDFInViewer(fileURL);
   }
 };
 

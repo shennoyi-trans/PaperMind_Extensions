@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import "splitpanes/dist/splitpanes.css";
-import { Ref, inject, ref, onMounted, onUnmounted } from "vue";
+import { Ref, computed, inject, ref, onMounted, onUnmounted } from "vue";
 
 import { disposable } from "@/base/dispose";
 import { debounce } from "@/base/misc";
@@ -39,8 +39,63 @@ const paperEntities = inject<Ref<IEntityCollection>>("paperEntities");
 const feedEntities = inject<Ref<IFeedEntityCollection>>("feedEntities");
 
 const dataView: Ref<HTMLElement | null> = ref(null);
+type ReaderEntry = {
+  type: "reader";
+  fileURL: string;
+  search: string;
+  page?: number;
+  zoom: number;
+  requestedAt: number;
+};
+
+type ListEntry = {
+  type: "list";
+  requestedAt: number;
+};
+
+type NavigationEntry = ReaderEntry | ListEntry;
+
+const navigationHistory = ref<NavigationEntry[]>([
+  { type: "list", requestedAt: Date.now() },
+]);
+const navigationHistoryIndex = ref(0);
+const currentNavigationEntry = computed(
+  () => navigationHistory.value[navigationHistoryIndex.value] || null
+);
+const currentReaderEntry = computed(() =>
+  currentNavigationEntry.value?.type === "reader"
+    ? currentNavigationEntry.value
+    : null
+);
+const currentReaderURL = computed(() => {
+  const entry = currentReaderEntry.value;
+  if (!entry?.fileURL) {
+    return "";
+  }
+
+  const params = new URLSearchParams({ file: entry.fileURL });
+  if (entry.search) {
+    params.set("search", entry.search);
+  }
+  if (entry.page) {
+    params.set("page", `${entry.page}`);
+  }
+  if (entry.zoom) {
+    params.set("zoom", `${entry.zoom}`);
+  }
+  return `viewer/viewer.html?${params.toString()}`;
+});
+const canReaderGoBack = computed(() => navigationHistoryIndex.value > 0);
+const canReaderGoForward = computed(
+  () => navigationHistoryIndex.value < navigationHistory.value.length - 1
+);
+const readerZoom = computed(() => currentReaderEntry.value?.zoom || 100);
+const isReaderMode = computed(
+  () => uiState.contentType === "library" && !!currentReaderEntry.value
+);
 
 let disposeCallbacks: (() => void)[] = [];
+let lastNavigationMouseAt = 0;
 
 //Prevent space bar from scrolling page
 disposable(
@@ -186,10 +241,18 @@ PLMainAPI.preferenceService.on(
 
 onMounted(() => {
   registerShortcutFromPreference();
+  window.addEventListener("mouseup", onNavigationMouse, true);
+  window.addEventListener("auxclick", onNavigationMouse, true);
+  window.addEventListener("keydown", onNavigationKeydown, true);
+  window.addEventListener("message", onReaderFrameMessage);
 });
 
 onUnmounted(() => {
   unregisterShortcutFromPreference();
+  window.removeEventListener("mouseup", onNavigationMouse, true);
+  window.removeEventListener("auxclick", onNavigationMouse, true);
+  window.removeEventListener("keydown", onNavigationKeydown, true);
+  window.removeEventListener("message", onReaderFrameMessage);
 });
 
 const unregisterShortcutFromPreference = () => {
@@ -216,12 +279,139 @@ const openSelectedEntities = () => {
         true
       );
 
-      PLAPI.fileService.open(fileURL);
+      openReader({
+        fileURL,
+        search: "",
+        requestedAt: Date.now(),
+      });
     });
   } else {
     uiState.selectedFeedEntities.forEach((entity) => {
       PLAPI.fileService.open(entity.mainURL);
     });
+  }
+};
+
+const openReader = (entry: {
+  fileURL: string;
+  search?: string;
+  page?: number;
+  zoom?: number;
+  requestedAt?: number;
+}) => {
+  if (!entry.fileURL) {
+    return;
+  }
+  const normalizedEntry: ReaderEntry = {
+    type: "reader",
+    fileURL: entry.fileURL,
+    search: `${entry.search || ""}`.trim(),
+    page: entry.page,
+    zoom: entry.zoom || 100,
+    requestedAt: entry.requestedAt || Date.now(),
+  };
+  navigationHistory.value = navigationHistory.value.slice(
+    0,
+    navigationHistoryIndex.value + 1
+  );
+  navigationHistory.value.push(normalizedEntry);
+  navigationHistoryIndex.value = navigationHistory.value.length - 1;
+};
+
+const readerBack = () => {
+  if (canReaderGoBack.value) {
+    navigationHistoryIndex.value -= 1;
+  }
+};
+
+const readerForward = () => {
+  if (canReaderGoForward.value) {
+    navigationHistoryIndex.value += 1;
+  }
+};
+
+const triggerReaderNavigation = (direction: "back" | "forward") => {
+  if (direction === "back" && canReaderGoBack.value) {
+    readerBack();
+    return true;
+  }
+  if (direction === "forward" && canReaderGoForward.value) {
+    readerForward();
+    return true;
+  }
+  return false;
+};
+
+const updateCurrentReader = (patch: Partial<ReaderEntry>) => {
+  const index = navigationHistoryIndex.value;
+  const entry = currentReaderEntry.value;
+  if (index < 0 || !entry || entry.type !== "reader") {
+    return;
+  }
+  navigationHistory.value[index] = {
+    ...entry,
+    ...patch,
+    requestedAt: Date.now(),
+  };
+};
+
+const readerZoomOut = () => {
+  updateCurrentReader({ zoom: Math.max(50, readerZoom.value - 10) });
+};
+
+const readerZoomIn = () => {
+  updateCurrentReader({ zoom: Math.min(200, readerZoom.value + 10) });
+};
+
+const onNavigationMouse = (event: MouseEvent) => {
+  const direction =
+    event.button === 3 ? "back" : event.button === 4 ? "forward" : null;
+  if (!direction) {
+    return;
+  }
+  const now = performance.now();
+  if (now - lastNavigationMouseAt < 250) {
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  lastNavigationMouseAt = now;
+  if (triggerReaderNavigation(direction)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+};
+
+const onNavigationKeydown = (event: KeyboardEvent) => {
+  const target = event.target as HTMLElement | null;
+  const isEditing =
+    target?.tagName === "INPUT" ||
+    target?.tagName === "TEXTAREA" ||
+    target?.isContentEditable;
+  if (event.defaultPrevented || isEditing) {
+    return;
+  }
+
+  const direction =
+    event.key === "BrowserBack" || (event.altKey && event.key === "ArrowLeft")
+      ? "back"
+      : event.key === "BrowserForward" ||
+          (event.altKey && event.key === "ArrowRight")
+        ? "forward"
+        : null;
+
+  if (direction && triggerReaderNavigation(direction)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+};
+
+const onReaderFrameMessage = (event: MessageEvent) => {
+  if (event.data?.source !== "papermind-reader-navigation") {
+    return;
+  }
+  if (event.data.direction === "back" || event.data.direction === "forward") {
+    triggerReaderNavigation(event.data.direction);
   }
 };
 
@@ -908,6 +1098,24 @@ disposable(
 );
 
 disposable(
+  PLMainAPI.windowProcessManagementService.onChanged(
+    "viewerOpenRequest",
+    (newValue: {
+      value: {
+        fileURL: string;
+        search: string;
+        page?: number;
+        requestedAt: number;
+      } | null;
+    }) => {
+      if (newValue.value) {
+        openReader(newValue.value);
+      }
+    }
+  )
+);
+
+disposable(
   PLMainAPI.preferenceService.onChanged(
     ["mainviewSortBy", "mainviewSortOrder"],
     clearSelected
@@ -930,7 +1138,13 @@ disposable(
 <template>
   <splitpanes @resized="onSidebarResized($event)">
     <pane :key="1" min-size="12" :size="prefState.sidebarWidth">
-      <SidebarView class="sidebar-windows-bg" />
+      <SidebarView
+        class="sidebar-windows-bg"
+        :can-reader-go-back="canReaderGoBack"
+        :can-reader-go-forward="canReaderGoForward"
+        @event:reader-back="readerBack"
+        @event:reader-forward="readerForward"
+      />
     </pane>
     <pane :key="2">
       <div class="grow flex flex-col h-screen bg-white dark:bg-neutral-800">
@@ -941,7 +1155,70 @@ disposable(
           @event:click="onMenuButtonClicked"
         />
         <div id="main-view" class="h-full w-full" ref="dataView">
-          <splitpanes @resized="onDetailPanelResized($event)">
+          <splitpanes
+            v-if="isReaderMode"
+            @resized="onDetailPanelResized($event)"
+          >
+            <pane :key="'reader'" :size="prefState.detailPanelWidth">
+              <div class="relative h-full w-full bg-neutral-100 dark:bg-neutral-950">
+                <iframe
+                  v-if="currentReaderURL"
+                  :key="currentReaderURL"
+                  :src="currentReaderURL"
+                  title="PaperMind PDF Reader"
+                  class="h-full w-full border-0"
+                ></iframe>
+                <div class="absolute bottom-4 right-4 z-10 flex items-center gap-2">
+                  <button
+                    class="h-8 w-8 rounded-md border border-neutral-300 bg-white text-sm text-neutral-700 shadow-sm hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                    type="button"
+                    @click="readerZoomOut"
+                  >
+                    -
+                  </button>
+                  <span
+                    class="h-8 min-w-12 rounded-md border border-neutral-300 bg-white px-2 text-center text-xs leading-8 text-neutral-700 shadow-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-200"
+                  >
+                    {{ readerZoom }}%
+                  </span>
+                  <button
+                    class="h-8 w-8 rounded-md border border-neutral-300 bg-white text-sm text-neutral-700 shadow-sm hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                    type="button"
+                    @click="readerZoomIn"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            </pane>
+            <pane :key="'reader-detail'" :size="100 - prefState.detailPanelWidth">
+              <PaperDetailView
+                :entity="
+                  uiState.selectedPaperEntities.length === 1
+                    ? uiState.selectedPaperEntities[0]
+                    : selectedEntityPlaceHolder
+                "
+                :slot1="uiSlotState.paperDetailsPanelSlot1"
+                :slot2="uiSlotState.paperDetailsPanelSlot2"
+                :slot3="uiSlotState.paperDetailsPanelSlot3"
+                v-show="
+                  uiState.selectedPaperEntities.length === 1 &&
+                  !uiState.showingCandidatesId
+                "
+              />
+
+              <CandidateView
+                v-if="uiState.showingCandidatesId"
+                v-show="uiState.showingCandidatesId"
+                :id="uiState.showingCandidatesId"
+                :candidates="
+                  uiState.metadataCandidates[uiState.showingCandidatesId]
+                "
+              />
+            </pane>
+          </splitpanes>
+
+          <splitpanes v-else @resized="onDetailPanelResized($event)">
             <pane
               :key="1"
               :size="

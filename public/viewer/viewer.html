@@ -27,70 +27,9 @@
       }
 
       .shell {
-        display: grid;
-        grid-template-rows: auto 1fr;
+        position: relative;
         width: 100%;
         height: 100%;
-      }
-
-      .toolbar {
-        display: grid;
-        grid-template-columns: 1fr auto;
-        gap: 12px;
-        align-items: center;
-        min-height: 44px;
-        padding: 6px 10px;
-        border-bottom: 1px solid #d1d5db;
-        background: #ffffff;
-        box-sizing: border-box;
-      }
-
-      .meta {
-        min-width: 0;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 12px;
-      }
-
-      .tag {
-        flex: 0 0 auto;
-        padding: 2px 7px;
-        border: 1px solid #d1d5db;
-        border-radius: 6px;
-        color: #374151;
-        background: #f9fafb;
-        line-height: 18px;
-      }
-
-      .search {
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        color: #4b5563;
-      }
-
-      .actions {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }
-
-      button {
-        height: 30px;
-        padding: 0 10px;
-        border: 1px solid #cbd5e1;
-        border-radius: 6px;
-        color: #111827;
-        background: #ffffff;
-        cursor: pointer;
-        font: inherit;
-        font-size: 12px;
-      }
-
-      button:hover {
-        background: #f3f4f6;
       }
 
       iframe {
@@ -111,15 +50,6 @@
   </head>
   <body>
     <main class="shell">
-      <header class="toolbar">
-        <div class="meta">
-          <span id="pageTag" class="tag">PDF</span>
-          <span id="searchText" class="search"></span>
-        </div>
-        <div class="actions">
-          <button id="openOriginal" type="button">Open Original</button>
-        </div>
-      </header>
       <iframe id="pdfFrame" title="PDF"></iframe>
       <div id="emptyState" class="empty" hidden>No PDF file was provided.</div>
     </main>
@@ -128,13 +58,12 @@
       const params = new URLSearchParams(window.location.search);
       const rawFile = params.get("file") || "";
       const search = params.get("search") || "";
+      const zoom = params.get("zoom") || "";
       const hashPage = /page=(\d+)/.exec(window.location.hash || "");
       const page = hashPage ? hashPage[1] : params.get("page") || "";
       const frame = document.getElementById("pdfFrame");
       const empty = document.getElementById("emptyState");
-      const pageTag = document.getElementById("pageTag");
-      const searchText = document.getElementById("searchText");
-      const openOriginal = document.getElementById("openOriginal");
+      let lastNavigationMouseAt = 0;
 
       const toFileURL = (value) => {
         if (/^(?:file|https?):\/\//i.test(value)) {
@@ -152,25 +81,75 @@
 
       const file = toFileURL(rawFile);
 
+      const postNavigation = (direction, event) => {
+        window.parent?.postMessage(
+          { source: "papermind-reader-navigation", direction },
+          "*"
+        );
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+      };
+
+      const onNavigationMouse = (event) => {
+        const direction =
+          event.button === 3 ? "back" : event.button === 4 ? "forward" : null;
+        if (!direction) {
+          return;
+        }
+        const now = performance.now();
+        if (now - lastNavigationMouseAt < 250) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        lastNavigationMouseAt = now;
+        postNavigation(direction, event);
+      };
+
+      const onNavigationKeydown = (event) => {
+        const target = event.target;
+        const isEditing =
+          target?.tagName === "INPUT" ||
+          target?.tagName === "TEXTAREA" ||
+          target?.isContentEditable;
+        if (event.defaultPrevented || isEditing) {
+          return;
+        }
+        const direction =
+          event.key === "BrowserBack" ||
+          (event.altKey && event.key === "ArrowLeft")
+            ? "back"
+            : event.key === "BrowserForward" ||
+                (event.altKey && event.key === "ArrowRight")
+              ? "forward"
+              : null;
+        if (direction) {
+          postNavigation(direction, event);
+        }
+      };
+
+      window.addEventListener("mouseup", onNavigationMouse, true);
+      window.addEventListener("auxclick", onNavigationMouse, true);
+      window.addEventListener("keydown", onNavigationKeydown, true);
+
       if (!rawFile) {
         frame.hidden = true;
         empty.hidden = false;
       } else {
         const pdfParams = new URLSearchParams();
+        pdfParams.set("toolbar", "0");
+        pdfParams.set("navpanes", "0");
+        pdfParams.set("scrollbar", "1");
         if (page) {
           pdfParams.set("page", page);
-          pageTag.textContent = `Page ${page}`;
+        }
+        if (zoom) {
+          pdfParams.set("zoom", zoom);
         }
         if (search) {
           pdfParams.set("search", search);
-          searchText.textContent = search;
-          searchText.title = search;
         }
-        const pdfHash = pdfParams.toString();
-        frame.src = pdfHash ? `${file}#${pdfHash}` : file;
-        openOriginal.addEventListener("click", () => {
-          window.open(frame.src, "_blank");
-        });
+        frame.src = `${file}#${pdfParams.toString()}`;
       }
     </script>
   </body>

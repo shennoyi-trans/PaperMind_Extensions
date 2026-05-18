@@ -9,6 +9,17 @@ import SidebarFeedsView from "./sidebar-feeds-view.vue";
 import SidebarLibraryView from "./sidebar-library-view.vue";
 
 const uiState = PLUIAPILocal.uiStateService.useState();
+defineProps({
+  canReaderGoBack: {
+    type: Boolean,
+    default: false,
+  },
+  canReaderGoForward: {
+    type: Boolean,
+    default: false,
+  },
+});
+const emits = defineEmits(["event:reader-back", "event:reader-forward"]);
 const sidebarPanelIndex = computed(() =>
   Math.max(0, ["library", "feed"].indexOf(uiState.sidebarPanel))
 );
@@ -41,6 +52,24 @@ const onViewContentSwitch = (view: number) => {
       <div class="flex-row flex items-center space-x-1.5 min-w-0">
         <img class="w-8 flex-none" :src="stickyNoteLogo" />
         <span class="text-sm font-semibold truncate">PaperMind</span>
+      </div>
+      <div class="ml-auto flex items-center gap-1 text-neutral-500">
+        <button
+          class="nodraggable-item h-7 w-7 rounded-md text-sm disabled:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700"
+          type="button"
+          :disabled="!canReaderGoBack"
+          @click="emits('event:reader-back')"
+        >
+          &lt;
+        </button>
+        <button
+          class="nodraggable-item h-7 w-7 rounded-md text-sm disabled:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700"
+          type="button"
+          :disabled="!canReaderGoForward"
+          @click="emits('event:reader-forward')"
+        >
+          &gt;
+        </button>
       </div>
     </div>
 

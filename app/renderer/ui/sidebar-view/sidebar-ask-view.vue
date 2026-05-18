@@ -77,16 +77,12 @@ const openEvidence = async (source: AskAnswer["sources"][number]) => {
     return;
   }
 
-  const params = new URLSearchParams({
-    file: fileURL,
-  });
   const searchText = evidenceSearchText(source);
-  if (searchText) {
-    params.set("search", searchText);
-  }
-
-  const pageHash = source.page ? `#page=${source.page}` : "";
-  window.open(`../viewer/viewer.html?${params.toString()}${pageHash}`, "_blank");
+  await PLMainAPI.windowProcessManagementService.openViewer(
+    fileURL,
+    searchText,
+    source.page
+  );
 };
 
 const compareExperiments = async () => {
