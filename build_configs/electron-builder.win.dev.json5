@@ -48,5 +48,25 @@
       from: "build/icon_v2.ico",
       to: "icon_v2.ico",
     },
+    {
+      from: "paperlib-entry-scrape-extension-main",
+      to: "bundled-extensions/paperlib-entry-scrape-extension-main",
+      filter: ["package.json", "dist/**", "public/**", "pdf-worker/**"],
+    },
+    {
+      from: "paperlib-metadata-scrape-extension-main",
+      to: "bundled-extensions/paperlib-metadata-scrape-extension-main",
+      filter: ["package.json", "dist/**"],
+    },
+    {
+      from: "paperlib-community-metadata-collection-main",
+      to: "bundled-extensions/paperlib-community-metadata-collection-main",
+      filter: ["package.json", "metadata/**", "pipeline/**"],
+    },
+    {
+      from: "paperlib-citation-count-extension-main",
+      to: "bundled-extensions/paperlib-citation-count-extension-main",
+      filter: ["package.json", "dist/**"],
+    },
   ],
 }

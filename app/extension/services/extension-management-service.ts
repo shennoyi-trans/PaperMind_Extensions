@@ -289,10 +289,15 @@ export class ExtensionManagementService extends Eventable<IExtensionManagementSe
       promises.push(
         new Promise(async (resolve, reject) => {
           try {
+            const installTarget = this._resolveStoredExtensionInstallTarget(
+              ie,
+              extInfo
+            );
             await this.install(
-              extInfo.originLocation || extInfo.id,
+              installTarget,
               false,
-              extInfo.version
+              extInfo.version,
+              BUNDLED_EXTENSION_PATHS[ie] !== undefined
             );
           } catch (e) {
             console.error(e);
@@ -312,8 +317,42 @@ export class ExtensionManagementService extends Eventable<IExtensionManagementSe
     this.fire({ installedLoaded: true });
   }
 
+  private _resolveStoredExtensionInstallTarget(
+    extensionID: string,
+    extInfo: IExtensionInfo
+  ) {
+    const originLocation = `${extInfo.originLocation || ""}`.trim();
+    if (!originLocation) {
+      return extInfo.id;
+    }
+
+    if (fs.existsSync(originLocation)) {
+      return originLocation;
+    }
+
+    const bundled = BUNDLED_EXTENSION_PATHS[extensionID];
+    const bundledPath = bundled
+      ? this._resolveBundledExtensionPath(bundled)
+      : undefined;
+    if (bundledPath) {
+      PLAPI.logService.warn(
+        `Stored bundled extension path is unavailable.`,
+        `${originLocation} -> ${bundledPath}`,
+        false,
+        "ExtManagementService"
+      );
+      return bundledPath;
+    }
+
+    return originLocation;
+  }
+
   async checkUpdate() {
     for (const [id, info] of Object.entries(this._installedExtensionInfos)) {
+      if (info.originLocation !== undefined) {
+        continue;
+      }
+
       try {
         const latestVersion = (
           await this._networkTool.get(
@@ -326,10 +365,7 @@ export class ExtensionManagementService extends Eventable<IExtensionManagementSe
           )
         ).body.version;
 
-        if (
-          latestVersion !== info.version &&
-          info.originLocation === undefined
-        ) {
+        if (latestVersion !== info.version) {
           PLAPI.logService.info(
             `New version of ${id} has been released.`,
             "Automatically updating...",
