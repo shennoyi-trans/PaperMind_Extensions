@@ -15,7 +15,7 @@
 import { existsSync } from "fs";
 import os from "os";
 import path from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 
 import { errorcatching } from "@/base/error";
 import { Eventable } from "@/base/event";
@@ -48,7 +48,19 @@ export interface IWindowProcessManagementServiceState {
     page?: number;
     requestedAt: number;
   } | null;
+  readerNavigationRequest: {
+    direction: "back" | "forward";
+    requestedAt: number;
+  } | null;
   [key: string]: any;
+}
+
+interface INativeReaderViewState {
+  bounds: Rectangle;
+  fileURL: string;
+  search: string;
+  page?: number;
+  zoom?: number;
 }
 
 export const IWindowProcessManagementService = createDecorator(
@@ -59,6 +71,16 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
   public browserWindows: WindowStorage;
   private _tray?: Tray;
   private _isQuitting = false;
+  private _nativeReaderWindow?: BrowserWindow;
+  private _nativeReaderViewState?: INativeReaderViewState;
+  private _nativeReaderURL = "";
+  private _nativeReaderHighlightTimer?: ReturnType<typeof setTimeout>;
+  private _nativeReaderHighlightCandidates: string[] = [];
+  private _nativeReaderHighlightIndex = 0;
+  private _nativeReaderFindRequestId = 0;
+  private _nativeReaderHighlightAttempts = 0;
+  private _nativeReaderHighlightWindow?: BrowserWindow;
+  private _nativeReaderHighlightOverlayTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     @IPreferenceService private readonly _preferenceService: PreferenceService
@@ -69,6 +91,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       destroyed: "",
       rendererProcess: "",
       viewerOpenRequest: null,
+      readerNavigationRequest: null,
     });
 
     this.browserWindows = new WindowStorage();
@@ -117,6 +140,22 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
     }
   }
 
+  private _isManagedChildWindowId(id: string) {
+    return id === Process.reader || id === Process.readerHighlight;
+  }
+
+  private _registerManagedWindow(id: string, win: BrowserWindow) {
+    if (this.browserWindows.has(id)) {
+      this.browserWindows.destroy(id);
+    }
+
+    this.browserWindows.set(id, win);
+    win.on("closed", () => {
+      this.browserWindows.remove(id);
+      this.fire({ destroyed: id });
+    });
+  }
+
   /**
    * Create Process with a BrowserWindow
    * @param id - window id
@@ -153,6 +192,9 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       didDestroy = true;
       this.browserWindows.remove(id);
       this.fire({ destroyed: id });
+    });
+    win.on("app-command", (event, command) => {
+      this._handleReaderNavigationCommand(command, event);
     });
 
     win.webContents.on(
@@ -257,6 +299,8 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       "focus",
       "close",
       "show",
+      "minimize",
+      "restore",
       "unmaximize",
       "maximize",
       "move",
@@ -268,10 +312,520 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
         if (eventCallbacks && eventCallbacks[eventName]) {
           eventCallbacks[eventName](win, e);
         }
+
+        if (
+          id === Process.renderer &&
+          ["move", "resize", "maximize", "unmaximize"].includes(eventName)
+        ) {
+          this._layoutNativeReaderWindow();
+        }
+        if (id === Process.renderer && eventName === "minimize") {
+          this._hideNativeReaderWindowForParentMinimize();
+        }
+        if (id === Process.renderer && ["show", "restore"].includes(eventName)) {
+          this._restoreNativeReaderWindowAfterParentShow();
+        }
       });
     }
 
     this.fire({ [id]: "created" });
+  }
+
+  private _handleReaderNavigationCommand(
+    command: string,
+    event?: { preventDefault?: () => void }
+  ) {
+    const direction =
+      command === "browser-backward"
+        ? "back"
+        : command === "browser-forward"
+          ? "forward"
+          : null;
+    if (!direction) {
+      return false;
+    }
+
+    event?.preventDefault?.();
+    this.fire({
+      readerNavigationRequest: {
+        direction,
+        requestedAt: Date.now(),
+      },
+    });
+    return true;
+  }
+
+  private _toPDFFileURL(value: string) {
+    if (/^(?:file|https?):\/\//i.test(value)) {
+      return encodeURI(value);
+    }
+
+    const normalized = value.replace(/\\/g, "/");
+    if (/^[a-z]:\//i.test(normalized)) {
+      return encodeURI(`file:///${normalized}`);
+    }
+    if (normalized.startsWith("/")) {
+      return encodeURI(`file://${normalized}`);
+    }
+    return value;
+  }
+
+  private _nativeReaderViewURL(state: INativeReaderViewState) {
+    const entryURL = this._constructEntryURL("index_reader.html");
+    const readerURL = entryURL.startsWith("http")
+      ? new URL(entryURL)
+      : new URL(pathToFileURL(entryURL).href);
+    const append = (key: string, value: string | number | undefined) => {
+      if (value === undefined || value === "") {
+        return;
+      }
+      readerURL.searchParams.set(key, `${value}`);
+    };
+
+    append("file", state.fileURL);
+    append("page", state.page);
+    append("zoom", state.zoom);
+    append("search", state.search);
+
+    return readerURL.href;
+  }
+
+  private _ensureNativeReaderWindow() {
+    const parent = this.browserWindows.get(Process.renderer);
+    if (!this._isWindowAlive(parent)) {
+      return null;
+    }
+
+    const managedReaderWindow = this.browserWindows.get(Process.reader);
+    if (this._isWindowAlive(managedReaderWindow)) {
+      this._nativeReaderWindow = managedReaderWindow;
+      return managedReaderWindow;
+    }
+
+    if (this._isWindowAlive(this._nativeReaderWindow)) {
+      this._registerManagedWindow(Process.reader, this._nativeReaderWindow);
+      return this._nativeReaderWindow;
+    }
+
+    const readerWindow = new BrowserWindow({
+      parent,
+      frame: false,
+      show: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      skipTaskbar: true,
+      hasShadow: false,
+      backgroundColor: "#52525b",
+      webPreferences: {
+        webSecurity: false,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+
+    this._registerManagedWindow(Process.reader, readerWindow);
+    readerWindow.setMenu(null);
+    readerWindow.on("closed", () => {
+      this._nativeReaderWindow = undefined;
+      this._nativeReaderURL = "";
+      this._nativeReaderHighlightCandidates = [];
+      this._nativeReaderFindRequestId = 0;
+      this._hideNativeReaderHighlightOverlay();
+    });
+    readerWindow.on("app-command", (event, command) => {
+      this._handleReaderNavigationCommand(command, event);
+    });
+    readerWindow.webContents.on("before-input-event", (event, input) => {
+      if (
+        input.key === "BrowserBack" ||
+        input.key === "BrowserForward" ||
+        (input.alt && (input.key === "ArrowLeft" || input.key === "ArrowRight"))
+      ) {
+        const direction =
+          input.key === "BrowserBack" || input.key === "ArrowLeft"
+            ? "browser-backward"
+            : "browser-forward";
+        if (this._handleReaderNavigationCommand(direction, event)) {
+          event.preventDefault();
+        }
+      }
+    });
+    readerWindow.webContents.on("found-in-page", (_event, result) => {
+      this._handleNativeReaderFindResult(result);
+    });
+    readerWindow.webContents.on("will-navigate", (event, url) => {
+      if (!url.startsWith("papermind-reader://")) {
+        return;
+      }
+
+      event.preventDefault();
+      try {
+        const parsed = new URL(url);
+        if (parsed.hostname === "navigate") {
+          this._handleReaderNavigationCommand(
+            parsed.pathname.includes("forward")
+              ? "browser-forward"
+              : "browser-backward",
+            event
+          );
+        }
+      } catch {
+        // Ignore malformed reader control URLs.
+      }
+    });
+    readerWindow.webContents.setWindowOpenHandler(({ url }) => {
+      if (url.startsWith("papermind-reader://")) {
+        try {
+          const parsed = new URL(url);
+          if (parsed.hostname === "navigate") {
+            this._handleReaderNavigationCommand(
+              parsed.pathname.includes("forward")
+                ? "browser-forward"
+                : "browser-backward"
+            );
+          }
+        } catch {
+          // Ignore malformed reader control URLs.
+        }
+        return { action: "deny" };
+      }
+      if (url.startsWith("http")) {
+        shell.openExternal(url);
+      }
+      return { action: "deny" };
+    });
+
+    this._nativeReaderWindow = readerWindow;
+    return readerWindow;
+  }
+
+  private _nativeReaderHighlightTexts(search: string) {
+    const normalized = `${search || ""}`
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!normalized) {
+      return [];
+    }
+
+    const candidates = [
+      normalized,
+      ...normalized.split(/(?<=[.!?。！？;；])\s+/g),
+      normalized.slice(0, 180),
+      normalized.slice(0, 120),
+      normalized.slice(0, 80),
+    ]
+      .map((candidate) => candidate.replace(/\s+/g, " ").trim())
+      .filter((candidate) => candidate.length >= 8);
+
+    return Array.from(new Set(candidates));
+  }
+
+  private _scheduleNativeReaderHighlight(delay = 500) {
+    if (this._nativeReaderHighlightTimer) {
+      clearTimeout(this._nativeReaderHighlightTimer);
+    }
+
+    const search = `${this._nativeReaderViewState?.search || ""}`.trim();
+    if (!search || !this._isWindowAlive(this._nativeReaderWindow)) {
+      return;
+    }
+
+    this._nativeReaderHighlightTimer = setTimeout(() => {
+      this._startNativeReaderHighlight(search);
+    }, delay);
+  }
+
+  private _startNativeReaderHighlight(search: string) {
+    const readerWindow = this._nativeReaderWindow;
+    if (!this._isWindowAlive(readerWindow)) {
+      return;
+    }
+
+    this._nativeReaderHighlightCandidates = this._nativeReaderHighlightTexts(search);
+    this._nativeReaderHighlightIndex = 0;
+    this._nativeReaderHighlightAttempts += 1;
+    readerWindow.webContents.stopFindInPage("clearSelection");
+    this._hideNativeReaderHighlightOverlay();
+    this._findNextNativeReaderHighlightCandidate();
+  }
+
+  private _findNextNativeReaderHighlightCandidate() {
+    const readerWindow = this._nativeReaderWindow;
+    if (!this._isWindowAlive(readerWindow)) {
+      return;
+    }
+
+    const candidate =
+      this._nativeReaderHighlightCandidates[this._nativeReaderHighlightIndex];
+    if (!candidate) {
+      this._nativeReaderFindRequestId = 0;
+      return;
+    }
+
+    this._nativeReaderFindRequestId = readerWindow.webContents.findInPage(
+      candidate,
+      {
+        forward: true,
+        findNext: false,
+        matchCase: false,
+      }
+    );
+  }
+
+  private _handleNativeReaderFindResult(result: {
+    requestId: number;
+    matches: number;
+    finalUpdate: boolean;
+    selectionArea?: Rectangle;
+  }) {
+    if (
+      !result.finalUpdate ||
+      result.requestId !== this._nativeReaderFindRequestId ||
+      !this._isWindowAlive(this._nativeReaderWindow)
+    ) {
+      return;
+    }
+
+    if (result.matches > 0) {
+      if (result.selectionArea) {
+        this._showNativeReaderHighlightOverlay(result.selectionArea);
+      }
+      return;
+    }
+
+    this._nativeReaderHighlightIndex += 1;
+    if (
+      this._nativeReaderHighlightIndex >=
+      this._nativeReaderHighlightCandidates.length
+    ) {
+      this._nativeReaderWindow.webContents.stopFindInPage("clearSelection");
+      if (this._nativeReaderHighlightAttempts < 4) {
+        this._scheduleNativeReaderHighlight(900);
+      }
+      return;
+    }
+
+    this._findNextNativeReaderHighlightCandidate();
+  }
+
+  private _ensureNativeReaderHighlightWindow() {
+    const readerWindow = this._nativeReaderWindow;
+    if (!this._isWindowAlive(readerWindow)) {
+      return null;
+    }
+
+    const managedOverlayWindow = this.browserWindows.get(
+      Process.readerHighlight
+    );
+    if (this._isWindowAlive(managedOverlayWindow)) {
+      this._nativeReaderHighlightWindow = managedOverlayWindow;
+      return managedOverlayWindow;
+    }
+
+    if (this._isWindowAlive(this._nativeReaderHighlightWindow)) {
+      this._registerManagedWindow(
+        Process.readerHighlight,
+        this._nativeReaderHighlightWindow
+      );
+      return this._nativeReaderHighlightWindow;
+    }
+
+    const overlayWindow = new BrowserWindow({
+      parent: readerWindow,
+      frame: false,
+      show: false,
+      transparent: true,
+      focusable: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      skipTaskbar: true,
+      hasShadow: false,
+      backgroundColor: "#00000000",
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+
+    overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+    this._registerManagedWindow(Process.readerHighlight, overlayWindow);
+    overlayWindow.setMenu(null);
+    overlayWindow.on("closed", () => {
+      this._nativeReaderHighlightWindow = undefined;
+    });
+    this._nativeReaderHighlightWindow = overlayWindow;
+    return overlayWindow;
+  }
+
+  private _layoutNativeReaderHighlightWindow() {
+    const readerWindow = this._nativeReaderWindow;
+    const overlayWindow = this._nativeReaderHighlightWindow;
+    if (!this._isWindowAlive(readerWindow) || !this._isWindowAlive(overlayWindow)) {
+      return;
+    }
+
+    overlayWindow.setBounds(readerWindow.getBounds());
+  }
+
+  private _showNativeReaderHighlightOverlay(selectionArea: Rectangle) {
+    if (selectionArea.width <= 0 || selectionArea.height <= 0) {
+      return;
+    }
+
+    const overlayWindow = this._ensureNativeReaderHighlightWindow();
+    if (!overlayWindow) {
+      return;
+    }
+
+    this._layoutNativeReaderHighlightWindow();
+    const html = this._nativeReaderHighlightOverlayHTML(selectionArea);
+    overlayWindow.loadURL(
+      `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
+    );
+    if (!overlayWindow.isVisible()) {
+      overlayWindow.showInactive();
+    }
+
+    if (this._nativeReaderHighlightOverlayTimer) {
+      clearTimeout(this._nativeReaderHighlightOverlayTimer);
+    }
+    this._nativeReaderHighlightOverlayTimer = setTimeout(() => {
+      this._hideNativeReaderHighlightOverlay();
+    }, 12000);
+  }
+
+  private _hideNativeReaderHighlightOverlay() {
+    if (this._nativeReaderHighlightOverlayTimer) {
+      clearTimeout(this._nativeReaderHighlightOverlayTimer);
+      this._nativeReaderHighlightOverlayTimer = undefined;
+    }
+    if (this._isWindowAlive(this._nativeReaderHighlightWindow)) {
+      this._nativeReaderHighlightWindow.hide();
+    }
+  }
+
+  private _destroyNativeReaderWindows() {
+    if (this._nativeReaderHighlightTimer) {
+      clearTimeout(this._nativeReaderHighlightTimer);
+      this._nativeReaderHighlightTimer = undefined;
+    }
+    if (this._nativeReaderHighlightOverlayTimer) {
+      clearTimeout(this._nativeReaderHighlightOverlayTimer);
+      this._nativeReaderHighlightOverlayTimer = undefined;
+    }
+
+    this._nativeReaderViewState = undefined;
+    this._nativeReaderURL = "";
+    this._nativeReaderHighlightCandidates = [];
+    this._nativeReaderFindRequestId = 0;
+    this._nativeReaderHighlightAttempts = 0;
+
+    this.browserWindows.destroy(Process.readerHighlight);
+    this._nativeReaderHighlightWindow = undefined;
+    this.browserWindows.destroy(Process.reader);
+    this._nativeReaderWindow = undefined;
+  }
+
+  private _nativeReaderHighlightOverlayHTML(selectionArea: Rectangle) {
+    const x = Math.max(0, selectionArea.x);
+    const y = Math.max(0, selectionArea.y);
+    const width = Math.max(4, selectionArea.width);
+    const height = Math.max(4, selectionArea.height);
+
+    return `
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      html, body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: transparent;
+        pointer-events: none;
+      }
+      .highlight {
+        position: absolute;
+        left: ${x}px;
+        top: ${y}px;
+        width: ${width}px;
+        height: ${height}px;
+        border-radius: 2px;
+        background: rgba(255, 214, 10, 0.42);
+        outline: 2px solid rgba(245, 158, 11, 0.85);
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.24);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="highlight"></div>
+  </body>
+</html>`;
+  }
+
+  private _layoutNativeReaderWindow() {
+    if (!this._nativeReaderViewState) {
+      return;
+    }
+
+    const parent = this.browserWindows.get(Process.renderer);
+    const readerWindow = this._nativeReaderWindow;
+    if (!this._isWindowAlive(parent) || !this._isWindowAlive(readerWindow)) {
+      return;
+    }
+
+    const parentBounds = parent.getContentBounds();
+    const bounds = this._nativeReaderViewState.bounds;
+    readerWindow.setBounds({
+      x: Math.round(parentBounds.x + bounds.x),
+      y: Math.round(parentBounds.y + bounds.y),
+      width: Math.max(1, Math.round(bounds.width)),
+      height: Math.max(1, Math.round(bounds.height)),
+    });
+    this._layoutNativeReaderHighlightWindow();
+  }
+
+  private _hideNativeReaderWindowForParentMinimize() {
+    if (this._isWindowAlive(this._nativeReaderWindow)) {
+      this._nativeReaderWindow.hide();
+    }
+    this._hideNativeReaderHighlightOverlay();
+  }
+
+  private _restoreNativeReaderWindowAfterParentShow() {
+    if (!this._nativeReaderViewState) {
+      return;
+    }
+
+    const readerWindow = this._ensureNativeReaderWindow();
+    if (!readerWindow) {
+      return;
+    }
+
+    this._layoutNativeReaderWindow();
+    readerWindow.showInactive();
+    readerWindow.webContents.invalidate();
+
+    setTimeout(() => {
+      if (
+        !this._nativeReaderViewState ||
+        !this._isWindowAlive(this._nativeReaderWindow)
+      ) {
+        return;
+      }
+
+      this._layoutNativeReaderWindow();
+      this._nativeReaderWindow.showInactive();
+      this._nativeReaderWindow.webContents.invalidate();
+    }, 80);
   }
 
   createMainRenderer() {
@@ -310,6 +864,14 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
 
           if (closeToTray && !this._isQuitting) {
             event?.preventDefault?.();
+            this._hideNativeReaderWindowForParentMinimize();
+            for (const [windowId, window] of Object.entries(
+              this.browserWindows.all()
+            )) {
+              if (windowId !== Process.renderer) {
+                this._safeHide(window);
+              }
+            }
             win.hide();
             this._ensureTray(win);
             return;
@@ -332,6 +894,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
               this._safeClose(window);
             }
           }
+          this._destroyNativeReaderWindows();
           this._safeDestroy(this.browserWindows.get(Process.renderer));
 
           if (process.platform !== "darwin") app.quit();
@@ -415,6 +978,51 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
     }
   }
 
+  showNativeReaderView(state: INativeReaderViewState) {
+    if (!state.fileURL || state.bounds.width <= 0 || state.bounds.height <= 0) {
+      this.hideNativeReaderView();
+      return;
+    }
+
+    const readerWindow = this._ensureNativeReaderWindow();
+    if (!readerWindow) {
+      return;
+    }
+
+    this._nativeReaderViewState = {
+      ...state,
+      search: `${state.search || ""}`.trim(),
+    };
+    this._layoutNativeReaderWindow();
+
+    const nextURL = this._nativeReaderViewURL(this._nativeReaderViewState);
+    if (nextURL !== this._nativeReaderURL) {
+      this._nativeReaderURL = nextURL;
+      this._nativeReaderHighlightAttempts = 0;
+      readerWindow.loadURL(nextURL);
+    }
+
+    if (!readerWindow.isVisible()) {
+      readerWindow.showInactive();
+    }
+  }
+
+  hideNativeReaderView() {
+    this._nativeReaderViewState = undefined;
+    if (this._nativeReaderHighlightTimer) {
+      clearTimeout(this._nativeReaderHighlightTimer);
+      this._nativeReaderHighlightTimer = undefined;
+    }
+    this._nativeReaderHighlightCandidates = [];
+    this._nativeReaderFindRequestId = 0;
+    this._nativeReaderHighlightAttempts = 0;
+    this._hideNativeReaderHighlightOverlay();
+    if (this._isWindowAlive(this._nativeReaderWindow)) {
+      this._nativeReaderWindow.webContents.stopFindInPage("clearSelection");
+      this._nativeReaderWindow.hide();
+    }
+  }
+
   /**
    * Destroy the window with the given id.
    * @param windowId - The id of the window to be destroyed
@@ -476,7 +1084,11 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
 
       for (const [windowId, win] of Object.entries(this.browserWindows.all())) {
         if (windowId !== Process.renderer) {
-          if (os.platform() === "darwin" || windowId === Process.quickpaste) {
+          if (
+            os.platform() === "darwin" ||
+            windowId === Process.quickpaste ||
+            this._isManagedChildWindowId(windowId)
+          ) {
             this._safeHide(win);
           } else {
             if (this._isWindowAlive(win)) {
@@ -531,9 +1143,7 @@ export class WindowProcessManagementService extends Eventable<IWindowProcessMana
       }
     } else {
       if (windowId === Process.renderer) {
-        for (const [, win] of Object.entries(this.browserWindows.all())) {
-          this._safeClose(win);
-        }
+        this._safeClose(this.browserWindows.get(Process.renderer));
         // Only quit the app when a real quit was requested (e.g. via tray Exit or before-quit).
         if (this._isQuitting && process.platform !== "darwin") {
           app.quit();

@@ -56,7 +56,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'app/renderer/index.html'),
-          index_quickpaste: resolve(__dirname, 'app/renderer/index_quickpaste.html')
+          index_quickpaste: resolve(__dirname, 'app/renderer/index_quickpaste.html'),
+          index_reader: resolve(__dirname, 'app/renderer/index_reader.html')
         },
       },
       outDir: 'dist/renderer',

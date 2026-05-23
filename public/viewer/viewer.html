@@ -136,20 +136,23 @@
         frame.hidden = true;
         empty.hidden = false;
       } else {
-        const pdfParams = new URLSearchParams();
-        pdfParams.set("toolbar", "0");
-        pdfParams.set("navpanes", "0");
-        pdfParams.set("scrollbar", "1");
+        const pdfParams = [];
+        const appendPdfParam = (key, value) => {
+          pdfParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+        };
+        appendPdfParam("toolbar", "0");
+        appendPdfParam("navpanes", "0");
+        appendPdfParam("scrollbar", "1");
         if (page) {
-          pdfParams.set("page", page);
+          appendPdfParam("page", page);
         }
         if (zoom) {
-          pdfParams.set("zoom", zoom);
+          appendPdfParam("zoom", zoom);
         }
         if (search) {
-          pdfParams.set("search", search);
+          appendPdfParam("search", search);
         }
-        frame.src = `${file}#${pdfParams.toString()}`;
+        frame.src = `${file}#${pdfParams.join("&")}`;
       }
     </script>
   </body>
