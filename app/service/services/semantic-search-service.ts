@@ -53,7 +53,7 @@ interface ISemanticChunkSearchRow extends ISemanticSearchRow {
   locator_text: string | null;
 }
 
-export interface ISemanticAskResult {
+export interface ISemanticSearchResult {
   paper: Entity;
   contextText: string;
   distance: number;
@@ -63,6 +63,8 @@ export interface ISemanticAskResult {
   pageEnd?: number;
   locatorText?: string;
 }
+
+export interface ISemanticAskResult extends ISemanticSearchResult {}
 
 export interface IPaperIndexedContext {
   id: string;
@@ -128,6 +130,17 @@ export class SemanticSearchService extends Eventable<{}> {
   @processing(ProcessingKey.General)
   @errorcatching("Failed to run semantic search.", true, "SemanticSearch", [])
   async search(query: string, topK = 20): Promise<Entity[]> {
+    return (await this.searchWithContext(query, topK)).map(
+      (result) => result.paper
+    );
+  }
+
+  @processing(ProcessingKey.General)
+  @errorcatching("Failed to run semantic search.", true, "SemanticSearch", [])
+  async searchWithContext(
+    query: string,
+    topK = 20
+  ): Promise<ISemanticSearchResult[]> {
     const trimmedQuery = query.trim();
     if (!trimmedQuery) {
       return [];
@@ -145,8 +158,7 @@ export class SemanticSearchService extends Eventable<{}> {
 
     const embedding = await this._embed(trimmedQuery);
     const rows = await this._searchHybridAskRows(trimmedQuery, embedding, topK);
-
-    return this._rowsToEntities(rows);
+    return this._rowsToSearchResults(rows, trimmedQuery);
   }
 
   @processing(ProcessingKey.General)
@@ -159,19 +171,28 @@ export class SemanticSearchService extends Eventable<{}> {
 
     const embedding = await this._embed(trimmedQuery);
     const rows = await this._searchHybridAskRows(trimmedQuery, embedding, topK);
+    return this._rowsToSearchResults(rows, trimmedQuery);
+  }
+
+  private async _rowsToSearchResults(
+    rows: ISemanticChunkSearchRow[],
+    query = ""
+  ): Promise<ISemanticSearchResult[]> {
     const papers = await this._rowsToEntities(rows);
     const byId = new Map(papers.map((paper) => [`${paper._id}`, paper]));
 
-    return rows
-      .map((row) => {
+    const results = await Promise.all(
+      rows.map(async (row) => {
         const paper = byId.get(row.id);
         if (!paper) {
           return null;
         }
 
-        const result: ISemanticAskResult = {
+        const refined = await this._refineSearchLocation(paper, row, query);
+        const result: ISemanticSearchResult = {
           paper,
-          contextText: row.chunk_text || row.document_text || "",
+          contextText:
+            refined.contextText || row.chunk_text || row.document_text || "",
           distance: row.distance,
         };
         if (row.section_type) {
@@ -180,18 +201,29 @@ export class SemanticSearchService extends Eventable<{}> {
         if (row.section_heading) {
           result.sectionHeading = row.section_heading;
         }
-        if (row.page_start) {
-          result.pageStart = row.page_start;
+        if (refined.pageStart || row.page_start) {
+          result.pageStart = refined.pageStart || row.page_start || undefined;
         }
-        if (row.page_end) {
-          result.pageEnd = row.page_end;
+        if (refined.pageEnd || row.page_end) {
+          result.pageEnd = refined.pageEnd || row.page_end || undefined;
         }
-        if (row.locator_text) {
-          result.locatorText = row.locator_text;
+        if (refined.locatorText || row.locator_text) {
+          result.locatorText = refined.locatorText || row.locator_text || undefined;
         }
+        (paper as any).semanticSearch = {
+          contextText: result.contextText,
+          distance: result.distance,
+          sectionType: result.sectionType,
+          sectionHeading: result.sectionHeading,
+          pageStart: result.pageStart,
+          pageEnd: result.pageEnd,
+          locatorText: result.locatorText,
+        };
         return result;
       })
-      .filter((item): item is ISemanticAskResult => item !== null);
+    );
+
+    return results.filter((item): item is ISemanticSearchResult => item !== null);
   }
 
   @processing(ProcessingKey.General)
@@ -1319,6 +1351,197 @@ export class SemanticSearchService extends Eventable<{}> {
         content: text.slice(start, end).trim(),
       };
     });
+  }
+
+  private async _refineSearchLocation(
+    paper: Entity,
+    row: ISemanticChunkSearchRow,
+    query: string
+  ): Promise<{
+    pageStart?: number;
+    pageEnd?: number;
+    contextText?: string;
+    locatorText?: string;
+  }> {
+    try {
+      const fulltext =
+        (await this._cacheService.loadFullText(paper, true)) ||
+        row.document_text ||
+        "";
+      const pageBlocks = this._documentPageBlocks(fulltext);
+      if (pageBlocks.length === 0) {
+        return {};
+      }
+
+      const terms = this._searchTerms(query);
+      const sourceFragments = this._searchFragments(
+        [row.locator_text, row.chunk_text].filter(Boolean).join("\n")
+      );
+      let best:
+        | {
+            page: number;
+            content: string;
+            score: number;
+          }
+        | undefined;
+
+      for (const pageBlock of pageBlocks) {
+        const normalizedPage = this._normalizeSearchText(pageBlock.content);
+        const compactPage = this._compactForSearch(pageBlock.content);
+        let score = 0;
+
+        if (row.page_start && pageBlock.page === row.page_start) {
+          score += 18;
+        }
+        if (
+          row.page_start &&
+          row.page_end &&
+          pageBlock.page >= row.page_start &&
+          pageBlock.page <= row.page_end
+        ) {
+          score += 8;
+        }
+
+        for (const term of terms) {
+          if (normalizedPage.includes(term)) {
+            score += 4;
+          }
+        }
+        for (const fragment of sourceFragments) {
+          const compactFragment = this._compactForSearch(fragment);
+          if (compactFragment.length >= 24 && compactPage.includes(compactFragment)) {
+            score += 36;
+          } else if (
+            compactFragment.length >= 48 &&
+            compactPage.includes(compactFragment.slice(0, 48))
+          ) {
+            score += 16;
+          }
+        }
+
+        if (!best || score > best.score) {
+          best = { page: pageBlock.page, content: pageBlock.content, score };
+        }
+      }
+
+      if (!best || best.score <= 0) {
+        return {};
+      }
+
+      const locatorText = this._bestLocatorText(
+        best.content,
+        terms,
+        sourceFragments
+      );
+      return {
+        pageStart: best.page,
+        pageEnd: best.page,
+        locatorText,
+        contextText: this._contextAroundLocator(best.content, locatorText),
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  private _normalizeSearchText(value: string) {
+    return `${value || ""}`
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  private _compactForSearch(value: string) {
+    return this._normalizeSearchText(value).replace(/\s+/g, "");
+  }
+
+  private _searchTerms(query: string) {
+    return Array.from(
+      new Set(
+        this._normalizeSearchText(query)
+          .split(" ")
+          .map((term) => term.trim())
+          .filter((term) => term.length >= 3)
+      )
+    ).slice(0, 12);
+  }
+
+  private _searchFragments(text: string) {
+    const normalized = `${text || ""}`.replace(/[ \t]+/g, " ").trim();
+    const candidates = [
+      ...normalized.split(/\n+/g),
+      ...normalized.split(/(?<=[.!?。！？;；])\s+/g),
+    ]
+      .map((item) => item.replace(/\s+/g, " ").trim())
+      .filter((item) => item.length >= 24);
+
+    return Array.from(new Set(candidates))
+      .map((item) => item.slice(0, 220))
+      .slice(0, 16);
+  }
+
+  private _bestLocatorText(
+    pageContent: string,
+    terms: string[],
+    sourceFragments: string[]
+  ) {
+    const candidates = this._searchFragments(pageContent);
+    if (candidates.length === 0) {
+      return `${pageContent || ""}`.replace(/\s+/g, " ").trim().slice(0, 220);
+    }
+
+    let best = candidates[0];
+    let bestScore = -1;
+    for (const candidate of candidates) {
+      const normalizedCandidate = this._normalizeSearchText(candidate);
+      const compactCandidate = this._compactForSearch(candidate);
+      let score = 0;
+      for (const term of terms) {
+        if (normalizedCandidate.includes(term)) {
+          score += 5;
+        }
+      }
+      for (const fragment of sourceFragments) {
+        const compactFragment = this._compactForSearch(fragment);
+        if (
+          compactFragment.length >= 24 &&
+          compactFragment.includes(compactCandidate.slice(0, 48))
+        ) {
+          score += 8;
+        }
+        if (
+          compactFragment.length >= 24 &&
+          compactCandidate.includes(compactFragment.slice(0, 48))
+        ) {
+          score += 12;
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = candidate;
+      }
+    }
+
+    return best.slice(0, 220);
+  }
+
+  private _contextAroundLocator(pageContent: string, locatorText: string) {
+    const cleanedPage = `${pageContent || ""}`.replace(/\s+/g, " ").trim();
+    if (!locatorText) {
+      return cleanedPage.slice(0, 720);
+    }
+
+    const index = cleanedPage
+      .toLowerCase()
+      .indexOf(locatorText.replace(/\s+/g, " ").trim().toLowerCase());
+    if (index < 0) {
+      return cleanedPage.slice(0, 720);
+    }
+
+    const start = Math.max(0, index - 240);
+    return cleanedPage.slice(start, start + 720);
   }
 
   private _semanticSegmentToChunks(args: {

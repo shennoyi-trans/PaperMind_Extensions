@@ -18,6 +18,7 @@ import type {
   ExperimentCompareColumn,
   ExperimentCompareResult,
 } from "@/service/services/ask-service";
+import type { ISemanticSearchResult } from "@/service/services/semantic-search-service";
 import { CategorizerType, PaperFolder } from "@/models/categorizer";
 import { PaperEntity } from "@/models/paper-entity";
 import { cmdOrCtrl } from "@/base/shortcut";
@@ -35,7 +36,19 @@ const QUICKPASTE_ASK_DUAL_MIN_HEIGHT = 340;
 // ====================
 // Data
 // ====================
-const paperEntities: Ref<PaperEntity[]> = ref([]);
+type SearchablePaper = PaperEntity & {
+  defaultSup?: string;
+  supplementaries?: Record<string, { url?: string }>;
+  semanticSearch?: {
+    contextText?: string;
+    distance?: number;
+    pageStart?: number;
+    pageEnd?: number;
+    locatorText?: string;
+  };
+};
+
+const paperEntities: Ref<SearchablePaper[]> = ref([]);
 const folders: Ref<PaperFolder[]> = ref([]);
 const askAnswer = ref("");
 const renderedAskAnswer = ref("");
@@ -374,19 +387,21 @@ const onSearchTextChanged = debounce(async () => {
       ? t("plugin.askFindingRelated")
       : askStatus.value;
 
-    let semanticResults: PaperEntity[] = [];
+    let semanticResults: ISemanticSearchResult[] = [];
     try {
-      semanticResults = (await PLAPI.semanticSearchService.search(
+      semanticResults = (await PLAPI.semanticSearchService.searchWithContext(
         query,
         8
-      )) as unknown as PaperEntity[];
+      )) as unknown as ISemanticSearchResult[];
     } catch {
       semanticResults = [];
     }
     if (requestSeq !== searchRequestSeq) {
       return;
     }
-    paperEntities.value = semanticResults.slice(0, 8);
+    paperEntities.value = semanticResults
+      .slice(0, 8)
+      .map((result) => result.paper as unknown as SearchablePaper);
     askStatus.value = "";
     if (paperEntities.value.length === 0) {
       // @ts-ignore
@@ -681,6 +696,54 @@ const openEvidenceInViewer = async (source: (typeof askSources.value)[number]) =
     source.page
   );
   return true;
+};
+
+const searchResultEvidenceText = (paper: SearchablePaper) =>
+  `${
+    paper.semanticSearch?.locatorText ||
+    paper.semanticSearch?.contextText ||
+    searchText.value ||
+    paper.title ||
+    ""
+  }`
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+
+const openSearchResultInViewer = async (paper: SearchablePaper | undefined) => {
+  if (!paper || `${paper.id || paper._id}` === "semantic-empty") {
+    return;
+  }
+  if (`${paper.id || paper._id}` === "search-in-google-scholar") {
+    await PLAPI.fileService.open(
+      `https://scholar.google.com/scholar?q=${searchText.value}`
+    );
+    return;
+  }
+
+  const sourceURL = paper.defaultSup
+    ? paper.supplementaries?.[paper.defaultSup]?.url
+    : paper.mainURL || paper.supURLs?.[0];
+  if (!sourceURL) {
+    return;
+  }
+
+  const fileURL = await PLAPI.fileService.access(sourceURL, true);
+  if (!fileURL) {
+    return;
+  }
+
+  await PLMainAPI.windowProcessManagementService.openViewer(
+    fileURL,
+    searchResultEvidenceText(paper),
+    paper.semanticSearch?.pageStart
+  );
+  searchText.value = "";
+  paperEntities.value = [];
+  await PLMainAPI.windowProcessManagementService.hide(
+    "quickpasteProcess",
+    true
+  );
 };
 
 const onCitationDoubleClick = async (event: MouseEvent) => {
@@ -1154,6 +1217,7 @@ onMounted(() => {
             :active="!isCompareMode && selectedIndex == index"
             class="h-[28px]"
             @click="() => !isCompareMode && (selectedIndex = index)"
+            @dblclick="() => !isCompareMode && openSearchResultInViewer(item)"
           />
         </div>
       </div>

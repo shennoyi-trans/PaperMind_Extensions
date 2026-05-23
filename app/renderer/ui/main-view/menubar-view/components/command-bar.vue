@@ -22,8 +22,13 @@ const commandInput = ref<HTMLInputElement | null>(null);
 const onSearchTextChanged = debounce(() => {
   uiState.commandBarText = `${commandText.value}`;
 
-  if (uiState.commandBarSearchMode === "semantic") {
-    uiState.querySentenceCommandbar = `semantic:${commandText.value}`;
+  if (
+    uiState.commandBarSearchMode === "semantic" ||
+    uiState.commandBarSearchMode === "general"
+  ) {
+    uiState.querySentenceCommandbar = commandText.value.trim()
+      ? `semantic:${commandText.value}`
+      : "";
     return;
   }
 

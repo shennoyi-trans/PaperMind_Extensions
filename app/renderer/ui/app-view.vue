@@ -78,14 +78,13 @@ const reloadPaperEntities = async () => {
     `${uiState.commandBarText || ""}`.trim().length > 0 ||
     `${uiState.querySentenceCommandbar || ""}`.startsWith("semantic:");
 
-  if (
-    uiState.commandBarSearchMode === "semantic" &&
-    uiState.querySentenceCommandbar.startsWith("semantic:")
-  ) {
-    paperEntities.value = await PLAPI.semanticSearchService.search(
-      uiState.commandBarText,
-      20
-    );
+  if (uiState.querySentenceCommandbar.startsWith("semantic:")) {
+    const semanticQuery =
+      uiState.querySentenceCommandbar.replace(/^semantic:/, "").trim() ||
+      uiState.commandBarText;
+    paperEntities.value = (
+      await PLAPI.semanticSearchService.searchWithContext(semanticQuery, 20)
+    ).map((result) => result.paper);
     PLUIAPILocal.uiStateService.fire({ entitiesReloaded: Date.now() });
     return;
   }
